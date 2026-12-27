@@ -1,14 +1,14 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List
 
 
 @dataclass
 class SpecialTokens:
-    pad_token: str = "<|pad|>"          # id: 0
-    eos_token: str = "<|endoftext|>"    # id: 1
+    pad_token: str = "<|pad|>"            # id: 0
+    eos_token: str = "<|endoftext|>"      # id: 1
     im_start_token: str = "<|im_start|>"  # id: 2
-    im_end_token: str = "<|im_end|>"    # id: 3
-    unk_token: str = "<|unk|>"          # id: 4
+    im_end_token: str = "<|im_end|>"      # id: 3
+    unk_token: str = "<|unk|>"            # id: 4
 
     def to_list(self) -> List[str]:
         return [
@@ -23,13 +23,14 @@ class SpecialTokens:
 @dataclass
 class ModelConfig:
     """
-    Kiến trúc hiện đại (Llama-3 / Qwen style) ~70.80M tham số:
+    Kiến trúc hiện đại tối ưu cho suy luận toán học (~69.62M tham số):
+    - Vocab 16,384 (nhờ tách từng chữ số 0-9)
+    - 17 lớp Transformer (60.18M tham số tập trung vào suy luận)
     - RMSNorm + RoPE + SwiGLU + GQA (9 Q heads, 3 KV heads) + Weight Tying
-    - Exact params: 70,797,888
     """
-    vocab_size: int = 24576
+    vocab_size: int = 16384
     d_model: int = 576
-    n_layers: int = 16
+    n_layers: int = 17
     n_heads: int = 9          # head_dim = 64
     n_kv_heads: int = 3       # GQA 3:1
     d_ff: int = 1536          # 8/3 * d_model cho SwiGLU
@@ -54,45 +55,39 @@ class DataConfig:
     sft_train_labels_bin: str = "data/sft_train_labels.bin"
     sft_val_ids_bin: str = "data/sft_val_ids.bin"
     sft_val_labels_bin: str = "data/sft_val_labels.bin"
+    math_eval_jsonl: str = "data/math_eval.jsonl"
 
-    # Tổng token pretrain mục tiêu: 2 tỷ token (1.98B train + 20M val)
-    target_pretrain_tokens: int = 2_000_000_000
-    val_pretrain_tokens: int = 20_000_000
-    tokenizer_train_docs: int = 250_000
+    # Pretrain 500M tokens (495M train + 5M val)
+    target_pretrain_tokens: int = 500_000_000
+    val_pretrain_tokens: int = 5_000_000
+    tokenizer_train_docs: int = 200_000
 
-    # Số mẫu hội thoại tổng hợp tạo bằng Python rule/template
-    synthetic_pretrain_docs: int = 40_000
-    synthetic_sft_samples: int = 35_000
+    # Số bài toán tự sinh bằng Python
+    synthetic_pretrain_docs: int = 250_000
+    synthetic_sft_samples: int = 180_000
+    eval_samples: int = 400
 
 
 @dataclass
 class PretrainTrainConfig:
-    """
-    Tối ưu cho 2x Tesla T4 (16GB VRAM/GPU) trên Kaggle:
-    - micro_batch_size=16 * seq_len=512 * 2 GPUs * grad_accum=8 = 131,072 tokens/step
-    - 2B tokens / 131,072 ≈ 15,259 steps
-    """
     out_dir: str = "checkpoints/pretrain"
     micro_batch_size: int = 16
-    grad_accum_steps: int = 8
-    max_steps: int = 15260
+    grad_accum_steps: int = 8   # 16 * 512 * 2 GPUs * 8 = 131,072 tokens/step (~3,776 steps cho 500M)
+    epochs: int = 1
     max_lr: float = 6e-4
     min_lr: float = 6e-5
-    warmup_steps: int = 500
+    warmup_ratio: float = 0.05
     weight_decay: float = 0.1
     grad_clip: float = 1.0
-    eval_interval: int = 500
-    eval_batches: int = 40
-    save_interval: int = 500
+    eval_interval: int = 250
+    eval_batches: int = 30
+    save_interval: int = 250
     log_interval: int = 20
     seed: int = 42
 
 
 @dataclass
 class SFTTrainConfig:
-    """
-    Fine-tune trò chuyện (chỉ tính loss trên phần trả lời của assistant)
-    """
     out_dir: str = "checkpoints/sft"
     micro_batch_size: int = 16
     grad_accum_steps: int = 4
@@ -103,14 +98,14 @@ class SFTTrainConfig:
     weight_decay: float = 0.05
     grad_clip: float = 1.0
     dropout: float = 0.05
-    eval_interval: int = 200
+    eval_interval: int = 300
     eval_batches: int = 30
-    save_interval: int = 300
-    log_interval: int = 10
+    save_interval: int = 500
+    log_interval: int = 20
     seed: int = 42
 
 
 SYSTEM_PROMPT: str = (
-    "Bạn là VietMini, một trợ lý AI tiếng Việt thân thiện, trung thực, "
-    "trả lời ngắn gọn, rõ ràng và không bịa đặt thông tin."
+    "Bạn là VietMath, trợ lý AI giải toán tiếng Việt. "
+    "Hãy suy luận từng bước rõ ràng, chính xác và kết thúc bằng dòng 'Đáp số: <kết quả>'."
 )
