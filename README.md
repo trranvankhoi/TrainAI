@@ -1,26 +1,33 @@
-# VietMini-70M (Train từ đầu trên 2x GPU T4 Kaggle)
+# VietMath-70M (Mô hình Giải Toán Tiếng Việt Train Từ Đầu)
 
-Mô hình ngôn ngữ trò chuyện tiếng Việt **70.80M tham số** tự huấn luyện từ đầu với kiến trúc hiện đại (**RMSNorm, RoPE, SwiGLU, GQA, Weight Tying**), `max_seq_len=512`, dữ liệu **2 tỷ token** và quy trình **Pretrain -> SFT ChatML**.
+Mô hình **69.62M tham số** chuyên giải toán tiếng Việt từng bước (`Lời giải:` -> `Đáp số:`), huấn luyện trên **500M token Pretrain + SFT CoT**, tối ưu cho **2x GPU T4 Kaggle**.
 
-## Quy trình chạy trên Kaggle (Chọn Accelerator: GPU T4 x2)
+## Chạy chuẩn từng ô trên Kaggle (Accelerator: GPU T4 x2)
 
-### Bước 1: Cài thư viện
-pip install -r requirements.txt
 
-Bước 2: Train Tokenizer tiếng Việt (~24.5k vocab)
-python tokenizer.py --train
+# Ô 1: Clone repo, vào đúng thư mục & cài thư viện
+!git clone https://github.com/trranvankhoi/TrainAI.git
+%cd /kaggle/working/TrainAI
+!pip install -q -r requirements.txt
 
-Bước 3: Chuẩn bị dữ liệu 2 tỷ token Pretrain + dữ liệu Chat SFT
-(File pretrain_train.bin sẽ nặng ~4 GB; bạn có thể kiểm tra dung lượng đĩa Kaggle còn trống ~19 GB trước khi chạy)
-python data_gen.py --mode all
+# (Khuyên dùng) Gắn HF_TOKEN để tải nhanh 500M token không bị giới hạn băng thông
+import os
+os.environ["HF_TOKEN"] = "hf_token_cua_ban"
 
-Bước 4: Pretrain trên 2x GPU T4 (~10-12 tiếng cho 2B tokens)
-torchrun --nproc_per_node=2 train.py --stage pretrain
-Nếu hết phiên 12 tiếng của Kaggle, lưu lại thư mục checkpoints/pretrain/ và data/, sau đó ở phiên mới chạy lại với cờ --resume:
-torchrun --nproc_per_node=2 train.py --stage pretrain --resume
+# Ô 2: Train Tokenizer tách từng chữ số 0-9 (16,384 vocab)
+!python3 tokenizer.py --train
 
-Bước 5: SFT để biến model thành Chatbot (không nối tiếp câu)
-torchrun --nproc_per_node=2 train.py --stage sft --init_from checkpoints/pretrain/best.pt
+# Ô 3: Tạo 500M token Pretrain + SFT giải toán + tập chấm điểm math_eval.jsonl
+!python3 data_gen.py --mode all
 
-Bước 6: Trò chuyện với Bot
-python infer.py --ckpt checkpoints/sft/best.pt
+# Ô 4: Pretrain 500M token trên 2x GPU T4 (~2.5 - 3 tiếng)
+!torchrun --nproc_per_node=2 train.py --stage pretrain
+
+# Ô 5: SFT giải toán từng bước (~35 phút)
+!torchrun --nproc_per_node=2 train.py --stage sft --init_from checkpoints/pretrain/best.pt
+
+# Ô 6: Chấm điểm tự động (%)
+!python3 infer.py --eval
+
+# Ô 7: Giải thử một bài toán ngay trên cell Kaggle
+!python3 infer.py --question "Vừa gà vừa chó có 36 con và 100 chân. Hỏi có bao nhiêu con chó?"
