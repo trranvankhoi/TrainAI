@@ -261,8 +261,12 @@ def train_model(
     if os.path.exists(VOCAB_PATH) and os.path.exists(MERGES_PATH):
         tokenizer = BPETokenizer.load(VOCAB_PATH, MERGES_PATH)
     else:
-        print("Chưa tìm thấy vocab/merges. Vui lòng chạy data_gen.py trước.")
-        raise FileNotFoundError(f"Không tìm thấy {VOCAB_PATH} hoặc {MERGES_PATH}")
+        print("Chưa tìm thấy vocab/merges. Đang train tokenizer từ corpus...")
+        tokenizer = BPETokenizer()
+        all_texts = [s["user"] for s in samples] + [s["assistant"] for s in samples]
+        tokenizer.train(all_texts)
+        tokenizer.save(VOCAB_PATH, MERGES_PATH)
+        print(f"Đã lưu vocab vào {VOCAB_PATH} và merges vào {MERGES_PATH}")
 
     # 3. Dataset
     dataset = TextDataset(tokenizer, samples, max_len=MAX_LEN)
