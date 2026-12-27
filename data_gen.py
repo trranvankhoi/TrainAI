@@ -1,408 +1,312 @@
 import argparse
+import math
 import os
-import random
-import re
-from typing import Dict, Iterator, List, Tuple
+import time
+from contextlib import nullcontext
 
 import numpy as np
-from datasets import load_dataset
-from tqdm import tqdm
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
-from config import DataConfig, ModelConfig, SYSTEM_PROMPT
-from tokenizer import VietTokenizer
-
-# ==============================================================================
-# 1. BỘ SINH DỮ LIỆU TỔNG HỢP BẰNG TEMPLATE & RULE PYTHON (TIẾNG VIỆT)
-# ==============================================================================
-
-VIETNAM_FACTS: List[Tuple[str, str]] = [
-    ("Thủ đô của Việt Nam là gì?", "Thủ đô của Việt Nam là Hà Nội."),
-    ("Thành phố nào đông dân nhất Việt Nam?", "Thành phố Hồ Chí Minh là đô thị đông dân nhất và là trung tâm kinh tế lớn nhất Việt Nam."),
-    ("Đỉnh núi cao nhất Việt Nam tên là gì?", "Đỉnh Fansipan thuộc dãy Hoàng Liên Sơn (Lào Cai) là đỉnh núi cao nhất Việt Nam với độ cao 3.147,3 mét."),
-    ("Ngày Quốc khánh Việt Nam là ngày nào?", "Ngày Quốc khánh nước Cộng hòa xã hội chủ nghĩa Việt Nam là ngày 2 tháng 9 hằng năm."),
-    ("Sông Mê Kông chảy vào Việt Nam gọi là gì?", "Đoạn sông Mê Kông chảy qua lãnh thổ Việt Nam được gọi là sông Cửu Long."),
-    ("Việt Nam có bao nhiêu tỉnh thành?", "Tính theo đơn vị hành chính cấp tỉnh trước đợt sáp nhập mới, Việt Nam có 63 tỉnh và thành phố trực thuộc trung ương (gồm 58 tỉnh và 5 thành phố trực thuộc trung ương)."),
-    ("Vịnh Hạ Long nằm ở tỉnh nào?", "Vịnh Hạ Long nằm ở tỉnh Quảng Ninh, miền Bắc Việt Nam."),
-    ("Truyện Kiều do ai sáng tác?", "Truyện Kiều (Đoạn trường tân thanh) là kiệt tác của đại thi hào Nguyễn Du."),
-    ("Quốc hoa của Việt Nam thường được nhắc đến là hoa gì?", "Hoa sen thường được xem là quốc hoa biểu trưng cho vẻ đẹp và tinh thần của người Việt Nam."),
-    ("Đơn vị tiền tệ của Việt Nam là gì?", "Đơn vị tiền tệ chính thức của Việt Nam là Đồng Việt Nam (ký hiệu: VND hoặc ₫)."),
-]
-
-GREETINGS_USER = [
-    "Xin chào", "Chào bạn", "Hello", "Hi bot", "Chào buổi sáng", "Bạn ơi",
-    "Có ai ở đó không?", "Rất vui được gặp bạn", "Bạn tên là gì?", "Bạn là ai thế?",
-]
-
-GREETINGS_ASSISTANT = [
-    "Xin chào! Mình là VietMini, trợ lý AI tiếng Việt. Mình có thể giúp gì cho bạn hôm nay?",
-    "Chào bạn! Rất vui được trò chuyện cùng bạn. Bạn cần mình hỗ trợ vấn đề gì?",
-    "Chào bạn! Mình là VietMini. Bạn cứ đặt câu hỏi nhé, mình sẽ cố gắng trả lời ngắn gọn và chính xác nhất.",
-]
-
-UNKNOWN_REALTIME_QUESTIONS = [
-    "Hôm nay thời tiết Hà Nội thế nào?",
-    "Giá vàng SJC lúc này bao nhiêu?",
-    "Tỷ số trận bóng đá tối qua là bao nhiêu?",
-    "Ngày mai trời có mưa không?",
-    "Bây giờ đang là mấy giờ?",
-    "Chứng khoán hôm nay tăng hay giảm?",
-]
-
-UNKNOWN_REPLIES = [
-    "Xin lỗi, mình là mô hình AI chạy ngoại tuyến nên không có quyền truy cập internet hay dữ liệu thời gian thực để biết thông tin này.",
-    "Mình không thể tra cứu thời gian, thời tiết hoặc tin tức trực tiếp hiện tại vì mình không được kết nối internet.",
-]
+from config import DataConfig, ModelConfig, PretrainTrainConfig, SFTTrainConfig
+from model import VietMiniLLM
 
 
-def generate_math_qa(rng: random.Random) -> Tuple[str, str]:
-    op = rng.choice(["+", "-", "*", "//", "pct", "cmp"])
-    a = rng.randint(1, 500)
-    b = rng.randint(1, 100)
+class PretrainMemmapDataset(Dataset):
+    def __init__(self, bin_path: str, seq_len: int):
+        if not os.path.exists(bin_path):
+            raise FileNotFoundError(f"Không tìm thấy {bin_path}. Hãy chạy data_gen.py --mode pretrain trước.")
+        self.data = np.memmap(bin_path, dtype=np.uint16, mode="r")
+        self.seq_len = seq_len
+        self.n_chunks = (len(self.data) - 1) // seq_len
 
-    if op == "+":
-        q = rng.choice([f"{a} + {b} bằng bao nhiêu?", f"Tính tổng của {a} và {b}.", f"Cho mình hỏi {a} cộng {b} ra mấy?"])
-        ans = f"{a} + {b} = {a + b}."
-    elif op == "-":
-        if a < b:
-            a, b = b, a
-        q = rng.choice([f"{a} - {b} bằng bao nhiêu?", f"Lấy {a} trừ đi {b} thì được mấy?"])
-        ans = f"{a} - {b} = {a - b}."
-    elif op == "*":
-        a = rng.randint(2, 50)
-        b = rng.randint(2, 30)
-        q = rng.choice([f"{a} nhân {b} bằng mấy?", f"Tính tích {a} * {b}."])
-        ans = f"{a} × {b} = {a * b}."
-    elif op == "//":
-        b = rng.randint(2, 20)
-        res = rng.randint(2, 40)
-        a = b * res
-        q = rng.choice([f"{a} chia {b} bằng bao nhiêu?", f"Tính {a} / {b}."])
-        ans = f"{a} chia {b} bằng {res}."
-    elif op == "pct":
-        pct = rng.choice([10, 20, 25, 50, 75])
-        base = rng.randint(1, 50) * 20
-        val = (base * pct) // 100
-        q = f"{pct}% của {base} là bao nhiêu?"
-        ans = f"{pct}% của {base} là {base} × {pct}/100 = {val}."
-    else:
-        q = f"Giữa {a} và {b}, số nào lớn hơn?"
-        if a > b:
-            ans = f"Số {a} lớn hơn số {b}."
-        elif a < b:
-            ans = f"Số {b} lớn hơn số {a}."
+    def __len__(self) -> int:
+        return self.n_chunks
+
+    def __getitem__(self, idx: int):
+        start = idx * self.seq_len
+        chunk = self.data[start : start + self.seq_len + 1].astype(np.int64)
+        x = torch.from_numpy(chunk[:-1].copy())
+        y = torch.from_numpy(chunk[1:].copy())
+        return x, y
+
+
+class SFTMemmapDataset(Dataset):
+    def __init__(self, ids_path: str, labels_path: str, seq_len: int):
+        if not (os.path.exists(ids_path) and os.path.exists(labels_path)):
+            raise FileNotFoundError(f"Không tìm thấy dữ liệu SFT. Hãy chạy data_gen.py --mode sft trước.")
+        self.ids = np.memmap(ids_path, dtype=np.uint16, mode="r").reshape(-1, seq_len)
+        self.labels = np.memmap(labels_path, dtype=np.int32, mode="r").reshape(-1, seq_len)
+
+    def __len__(self) -> int:
+        return self.ids.shape[0]
+
+    def __getitem__(self, idx: int):
+        full_ids = self.ids[idx].astype(np.int64)
+        full_lbls = self.labels[idx].astype(np.int64)
+        # Dịch trái 1 bước cho causal next-token prediction
+        x = torch.from_numpy(full_ids[:-1].copy())
+        y = torch.from_numpy(full_lbls[1:].copy())
+        return x, y
+
+
+def setup_ddp():
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        rank = int(os.environ["RANK"])
+        local_rank = int(os.environ["LOCAL_RANK"])
+        world_size = int(os.environ["WORLD_SIZE"])
+        dist.init_process_group(backend="nccl")
+        torch.cuda.set_device(local_rank)
+        device = torch.device("cuda", local_rank)
+        return True, rank, local_rank, world_size, device
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return False, 0, 0, 1, device
+
+
+def cleanup_ddp(is_ddp: bool):
+    if is_ddp:
+        dist.destroy_process_group()
+
+
+def get_cosine_lr(step: int, warmup_steps: int, max_steps: int, max_lr: float, min_lr: float) -> float:
+    if step < warmup_steps:
+        return max_lr * (step + 1) / max(1, warmup_steps)
+    if step >= max_steps:
+        return min_lr
+    decay_ratio = (step - warmup_steps) / max(1, max_steps - warmup_steps)
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
+    return min_lr + coeff * (max_lr - min_lr)
+
+
+def configure_optimizer(model: VietMiniLLM, lr: float, weight_decay: float):
+    # Chỉ áp dụng weight decay cho ma trận >= 2D, không áp dụng cho RMSNorm 1D
+    decay_params = []
+    nodecay_params = []
+    seen = set()
+    for p in model.parameters():
+        if not p.requires_grad or id(p) in seen:
+            continue
+        seen.add(id(p))
+        if p.dim() >= 2:
+            decay_params.append(p)
         else:
-            ans = f"Hai số {a} và {b} bằng nhau."
-    return q, ans
+            nodecay_params.append(p)
+
+    optim_groups = [
+        {"params": decay_params, "weight_decay": weight_decay},
+        {"params": nodecay_params, "weight_decay": 0.0},
+    ]
+    use_fused = torch.cuda.is_available()
+    return torch.optim.AdamW(optim_groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
 
 
-def generate_string_qa(rng: random.Random) -> Tuple[str, str]:
-    words = ["Việt Nam", "Hà Nội", "trí tuệ nhân tạo", "học máy", "lập trình", "mùa thu", "cà phê sữa đá", "bánh mì"]
-    w = rng.choice(words)
-    task = rng.choice(["len", "upper", "even_odd", "reverse_word"])
-    if task == "len":
-        return (
-            f"Cụm từ \"{w}\" có bao nhiêu ký tự (tính cả dấu cách)?",
-            f"Cụm từ \"{w}\" có {len(w)} ký tự.",
-        )
-    if task == "upper":
-        return (
-            f"Hãy viết hoa toàn bộ cụm từ \"{w}\".",
-            f"Dạng viết hoa là: {w.upper()}",
-        )
-    if task == "even_odd":
-        n = rng.randint(1, 9999)
-        kind = "số chẵn" if n % 2 == 0 else "số lẻ"
-        return (
-            f"Số {n} là số chẵn hay số lẻ?",
-            f"Số {n} là {kind} vì {n} {'chia hết' if n % 2 == 0 else 'không chia hết'} cho 2.",
-        )
-    # reverse_word
-    parts = w.split()
-    rev = " ".join(reversed(parts))
-    return (
-        f"Đảo ngược thứ tự các từ trong cụm \"{w}\" sẽ thành gì?",
-        f"Khi đảo ngược thứ tự các từ, ta được: \"{rev}\".",
+@torch.no_grad()
+def evaluate(model, val_loader, eval_batches: int, device, ctx, is_ddp: bool) -> float:
+    model.eval()
+    total_loss = 0.0
+    n = 0
+    for i, (x, y) in enumerate(val_loader):
+        if i >= eval_batches:
+            break
+        x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+        with ctx:
+            _, loss, _ = model(x, targets=y)
+        total_loss += loss.item()
+        n += 1
+
+    avg = total_loss / max(1, n)
+    if is_ddp:
+        t = torch.tensor([avg], device=device)
+        dist.all_reduce(t, op=dist.ReduceOp.AVG)
+        avg = t.item()
+    model.train()
+    return avg
+
+
+def save_checkpoint(
+    path: str,
+    raw_model: VietMiniLLM,
+    optimizer: torch.optim.Optimizer,
+    scaler: torch.amp.GradScaler,
+    step: int,
+    best_val_loss: float,
+    model_cfg: ModelConfig,
+):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = path + ".tmp"
+    torch.save(
+        {
+            "model": raw_model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scaler": scaler.state_dict(),
+            "step": step,
+            "best_val_loss": best_val_loss,
+            "model_config": vars(model_cfg),
+        },
+        tmp_path,
+    )
+    os.replace(tmp_path, path)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--stage", choices=["pretrain", "sft"], required=True)
+    parser.add_argument("--resume", action="store_true", help="Tiếp tục từ checkpoints/<stage>/latest.pt")
+    parser.add_argument("--init_from", type=str, default="", help="Đường dẫn checkpoint pretrain để chạy SFT")
+    args = parser.parse_args()
+
+    is_ddp, rank, local_rank, world_size, device = setup_ddp()
+    is_master = rank == 0
+    dcfg = DataConfig()
+    mcfg = ModelConfig()
+
+    if args.stage == "pretrain":
+        tcfg = PretrainTrainConfig()
+        train_ds = PretrainMemmapDataset(dcfg.pretrain_train_bin, mcfg.max_seq_len)
+        val_ds = PretrainMemmapDataset(dcfg.pretrain_val_bin, mcfg.max_seq_len)
+        max_steps = tcfg.max_steps
+        warmup_steps = tcfg.warmup_steps
+    else:
+        tcfg = SFTTrainConfig()
+        mcfg.dropout = tcfg.dropout
+        train_ds = SFTMemmapDataset(dcfg.sft_train_ids_bin, dcfg.sft_train_labels_bin, mcfg.max_seq_len)
+        val_ds = SFTMemmapDataset(dcfg.sft_val_ids_bin, dcfg.sft_val_labels_bin, mcfg.max_seq_len)
+        steps_per_epoch = max(1, len(train_ds) // (tcfg.micro_batch_size * world_size * tcfg.grad_accum_steps))
+        max_steps = steps_per_epoch * tcfg.epochs
+        warmup_steps = int(max_steps * tcfg.warmup_ratio)
+
+    torch.manual_seed(tcfg.seed + rank)
+    np.random.seed(tcfg.seed + rank)
+
+    train_sampler = DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True) if is_ddp else None
+    val_sampler = DistributedSampler(val_ds, num_replicas=world_size, rank=rank, shuffle=False) if is_ddp else None
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=tcfg.micro_batch_size,
+        shuffle=(train_sampler is None),
+        sampler=train_sampler,
+        num_workers=2,
+        pin_memory=True,
+        drop_last=True,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=tcfg.micro_batch_size,
+        shuffle=False,
+        sampler=val_sampler,
+        num_workers=2,
+        pin_memory=True,
+        drop_last=False,
     )
 
+    raw_model = VietMiniLLM(mcfg).to(device)
+    if is_master:
+        print(f"[{args.stage.upper()}] Số tham số mô hình: {raw_model.count_parameters():,} "
+              f"({raw_model.count_parameters()/1e6:.2f}M) | GPUs: {world_size} | Max steps: {max_steps:,}")
 
-def generate_synthetic_sft_conversations(num_samples: int, seed: int = 42) -> List[List[Dict[str, str]]]:
-    rng = random.Random(seed)
-    conversations: List[List[Dict[str, str]]] = []
+    optimizer = configure_optimizer(raw_model, lr=tcfg.max_lr, weight_decay=tcfg.weight_decay)
+    use_amp = device.type == "cuda"
+    # T4 không có BF16 hardware -> dùng FP16 + GradScaler
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    ctx = torch.amp.autocast("cuda", dtype=torch.float16) if use_amp else nullcontext()
 
-    for _ in range(num_samples):
-        msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
-        pattern = rng.random()
+    start_step = 0
+    best_val_loss = float("inf")
+    latest_ckpt = os.path.join(tcfg.out_dir, "latest.pt")
 
-        if pattern < 0.18:
-            # Chào hỏi + 1 lượt hỏi thêm
-            msgs.append({"role": "user", "content": rng.choice(GREETINGS_USER)})
-            msgs.append({"role": "assistant", "content": rng.choice(GREETINGS_ASSISTANT)})
-            if rng.random() < 0.6:
-                q, a = generate_math_qa(rng)
-                msgs.append({"role": "user", "content": q})
-                msgs.append({"role": "assistant", "content": a})
-        elif pattern < 0.48:
-            # Toán học 1-2 lượt
-            q, a = generate_math_qa(rng)
-            msgs.append({"role": "user", "content": q})
-            msgs.append({"role": "assistant", "content": a})
-            if rng.random() < 0.4:
-                msgs.append({"role": "user", "content": "Cảm ơn bạn nhé!"})
-                msgs.append({"role": "assistant", "content": "Không có chi! Nếu cần tính thêm gì bạn cứ hỏi nhé."})
-        elif pattern < 0.72:
-            # Kiến thức Việt Nam
-            q, a = rng.choice(VIETNAM_FACTS)
-            msgs.append({"role": "user", "content": q})
-            msgs.append({"role": "assistant", "content": a})
-        elif pattern < 0.88:
-            # Xử lý ngôn ngữ / logic đơn giản
-            q, a = generate_string_qa(rng)
-            msgs.append({"role": "user", "content": q})
-            msgs.append({"role": "assistant", "content": a})
-        else:
-            # Từ chối trung thực khi không biết
-            msgs.append({"role": "user", "content": rng.choice(UNKNOWN_REALTIME_QUESTIONS)})
-            msgs.append({"role": "assistant", "content": rng.choice(UNKNOWN_REPLIES)})
+    if args.resume and os.path.exists(latest_ckpt):
+        ckpt = torch.load(latest_ckpt, map_location=device, weights_only=False)
+        raw_model.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        scaler.load_state_dict(ckpt["scaler"])
+        start_step = ckpt["step"]
+        best_val_loss = ckpt["best_val_loss"]
+        if is_master:
+            print(f"[{args.stage.upper()}] Resume từ step {start_step} (best_val_loss={best_val_loss:.4f})")
+    elif args.stage == "sft":
+        init_path = args.init_from or os.path.join(PretrainTrainConfig.out_dir, "latest.pt")
+        if not os.path.exists(init_path):
+            raise FileNotFoundError(f"SFT cần checkpoint pretrain tại '{init_path}'.")
+        ckpt = torch.load(init_path, map_location=device, weights_only=False)
+        raw_model.load_state_dict(ckpt["model"])
+        if is_master:
+            print(f"[SFT] Đã nạp trọng số Pretrain từ '{init_path}'")
 
-        conversations.append(msgs)
+    model = DDP(raw_model, device_ids=[local_rank]) if is_ddp else raw_model
 
-    return conversations
+    tokens_per_step = tcfg.micro_batch_size * mcfg.max_seq_len * world_size * tcfg.grad_accum_steps
+    data_iter = iter(train_loader)
+    epoch = 0
+    if train_sampler is not None:
+        train_sampler.set_epoch(epoch)
 
+    t0 = time.time()
+    model.train()
 
-def generate_synthetic_pretrain_texts(num_docs: int, seed: int = 42) -> Iterator[str]:
-    rng = random.Random(seed)
-    for _ in range(num_docs):
-        r = rng.random()
-        if r < 0.4:
-            q, a = generate_math_qa(rng)
-            yield f"Bài toán: {q}\nLời giải: {a}"
-        elif r < 0.7:
-            q, a = rng.choice(VIETNAM_FACTS)
-            yield f"Kiến thức phổ thông: {q} {a}"
-        else:
-            q, a = generate_string_qa(rng)
-            yield f"Câu hỏi: {q}\nTrả lời: {a}"
+    for step in range(start_step, max_steps):
+        lr = get_cosine_lr(step, warmup_steps, max_steps, tcfg.max_lr, tcfg.min_lr)
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr
 
+        optimizer.zero_grad(set_to_none=True)
+        accum_loss = 0.0
 
-# ==============================================================================
-# 2. XÂY DỰNG DỮ LIỆU PRETRAIN (~2 TỶ TOKEN -> .BIN UINT16)
-# ==============================================================================
+        for micro_step in range(tcfg.grad_accum_steps):
+            try:
+                x, y = next(data_iter)
+            except StopIteration:
+                epoch += 1
+                if train_sampler is not None:
+                    train_sampler.set_epoch(epoch)
+                data_iter = iter(train_loader)
+                x, y = next(data_iter)
 
-def is_clean_vietnamese_text(text: str) -> bool:
-    if len(text) < 80:
-        return False
-    # Lọc văn bản toàn ký tự rác / URL spam
-    alpha_chars = sum(c.isalpha() for c in text)
-    if alpha_chars / max(len(text), 1) < 0.55:
-        return False
-    return True
+            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+            sync_context = model.no_sync() if (is_ddp and micro_step < tcfg.grad_accum_steps - 1) else nullcontext()
 
+            with sync_context:
+                with ctx:
+                    _, loss, _ = model(x, targets=y)
+                    loss = loss / tcfg.grad_accum_steps
+                scaler.scale(loss).backward()
+                accum_loss += loss.item()
 
-def stream_pretrain_texts(synthetic_docs: int) -> Iterator[str]:
-    # 1. Nguồn tổng hợp Python
-    yield from generate_synthetic_pretrain_texts(synthetic_docs)
+        scaler.unscale_(optimizer)
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.grad_clip)
+        scaler.step(optimizer)
+        scaler.update()
 
-    # 2. Wikipedia tiếng Việt (~1.29M bài)
-    try:
-        print("[DataGen] Đang stream wikimedia/wikipedia (20231101.vi)...")
-        wiki_ds = load_dataset("wikimedia/wikipedia", "20231101.vi", split="train", streaming=True)
-        for row in wiki_ds:
-            text = (row.get("text") or "").strip()
-            if is_clean_vietnamese_text(text):
-                yield text
-    except Exception as e:
-        print(f"[DataGen] Cảnh báo Wikipedia: {e}")
+        if is_master and (step + 1) % tcfg.log_interval == 0:
+            dt = time.time() - t0
+            tok_sec = (tokens_per_step * tcfg.log_interval) / max(dt, 1e-6)
+            seen_b = ((step + 1) * tokens_per_step) / 1e9
+            print(
+                f"step {step+1:6d}/{max_steps} | loss {accum_loss:.4f} | lr {lr:.2e} | "
+                f"gnorm {grad_norm:.2f} | {tok_sec:,.0f} tok/s | seen {seen_b:.3f}B"
+            )
+            t0 = time.time()
 
-    # 3. FineWeb-2 tiếng Việt (61M+ tài liệu -> đủ dư cho 2 tỷ token)
-    try:
-        print("[DataGen] Đang stream HuggingFaceFW/fineweb-2 (vie_Latn)...")
-        fw_ds = load_dataset("HuggingFaceFW/fineweb-2", name="vie_Latn", split="train", streaming=True)
-        for row in fw_ds:
-            text = re.sub(r"\n{3,}", "\n\n", (row.get("text") or "").strip())
-            if is_clean_vietnamese_text(text):
-                yield text
-    except Exception as e:
-        print(f"[DataGen] Cảnh báo FineWeb-2: {e}")
+        if (step + 1) % tcfg.eval_interval == 0 or (step + 1) == max_steps:
+            val_loss = evaluate(model, val_loader, tcfg.eval_batches, device, ctx, is_ddp)
+            if is_master:
+                ppl = math.exp(min(val_loss, 20.0))
+                print(f">>> [EVAL step {step+1}] val_loss={val_loss:.4f} | ppl={ppl:.2f}")
+                if val_loss < best_val_loss:
+                    best_val_loss = val_loss
+                    save_checkpoint(
+                        os.path.join(tcfg.out_dir, "best.pt"),
+                        raw_model, optimizer, scaler, step + 1, best_val_loss, mcfg,
+                    )
 
+        if is_master and ((step + 1) % tcfg.save_interval == 0 or (step + 1) == max_steps):
+            save_checkpoint(latest_ckpt, raw_model, optimizer, scaler, step + 1, best_val_loss, mcfg)
+            print(f">>> Đã lưu checkpoint tại {latest_ckpt} (step {step+1})")
 
-def build_pretrain_bin(cfg: DataConfig, target_tokens: int) -> None:
-    os.makedirs(os.path.dirname(cfg.pretrain_train_bin), exist_ok=True)
-    tok = VietTokenizer(cfg.tokenizer_path)
-
-    val_target = min(cfg.val_pretrain_tokens, max(1_000_000, target_tokens // 100))
-    train_target = target_tokens - val_target
-
-    print(f"[DataGen] Bắt đầu tạo pretrain binary:")
-    print(f"  - Train target: {train_target:,} tokens -> {cfg.pretrain_train_bin}")
-    print(f"  - Val target:   {val_target:,} tokens -> {cfg.pretrain_val_bin}")
-
-    batch_texts: List[str] = []
-    batch_size = 512
-    val_written = 0
-    train_written = 0
-
-    pbar = tqdm(total=target_tokens, unit="tok", desc="Tokenizing 2B pretrain")
-
-    with open(cfg.pretrain_val_bin, "wb") as f_val, open(cfg.pretrain_train_bin, "wb") as f_train:
-        for text in stream_pretrain_texts(cfg.synthetic_pretrain_docs):
-            batch_texts.append(text)
-            if len(batch_texts) < batch_size:
-                continue
-
-            encoded_list = tok.encode_batch(batch_texts, add_eos=True)
-            batch_texts.clear()
-            flat = [tid for seq in encoded_list for tid in seq]
-            arr = np.asarray(flat, dtype=np.uint16)
-
-            if val_written < val_target:
-                need = val_target - val_written
-                take = arr[:need]
-                take.tofile(f_val)
-                val_written += len(take)
-                pbar.update(len(take))
-                arr = arr[need:]
-
-            if len(arr) > 0 and train_written < train_target:
-                need = train_target - train_written
-                take = arr[:need]
-                take.tofile(f_train)
-                train_written += len(take)
-                pbar.update(len(take))
-
-            if train_written >= train_target and val_written >= val_target:
-                break
-
-        # Flush phần còn dư nếu chưa đủ target
-        if batch_texts and (train_written < train_target or val_written < val_target):
-            encoded_list = tok.encode_batch(batch_texts, add_eos=True)
-            arr = np.asarray([tid for seq in encoded_list for tid in seq], dtype=np.uint16)
-            if val_written < val_target:
-                take = arr[: val_target - val_written]
-                take.tofile(f_val)
-                val_written += len(take)
-                arr = arr[len(take) :]
-            if len(arr) > 0 and train_written < train_target:
-                take = arr[: train_target - train_written]
-                take.tofile(f_train)
-                train_written += len(take)
-
-    pbar.close()
-    print(f"[DataGen] Hoàn tất Pretrain! Train={train_written:,} tokens, Val={val_written:,} tokens.")
-
-
-# ==============================================================================
-# 3. XÂY DỰNG DỮ LIỆU SFT TRÒ CHUYỆN (CHATML + LOSS MASKING)
-# ==============================================================================
-
-def normalize_hf_chat_row(row: dict) -> List[Dict[str, str]]:
-    """Chuẩn hóa nhiều định dạng dataset hội thoại/alpaca trên HuggingFace về ChatML."""
-    msgs: List[Dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
-
-    # Định dạng ShareGPT / Multi-turn: cột 'conversations' hoặc 'messages'
-    conv = row.get("conversations") or row.get("messages")
-    if isinstance(conv, list) and len(conv) >= 2:
-        for turn in conv:
-            if not isinstance(turn, dict):
-                continue
-            raw_role = str(turn.get("from") or turn.get("role") or "").lower()
-            text = str(turn.get("value") or turn.get("content") or "").strip()
-            if not text:
-                continue
-            if raw_role in ("human", "user"):
-                msgs.append({"role": "user", "content": text})
-            elif raw_role in ("gpt", "assistant", "bot"):
-                msgs.append({"role": "assistant", "content": text})
-        if len(msgs) >= 3:
-            return msgs
-        return []
-
-    # Định dạng Alpaca: instruction / input / output
-    instruction = str(row.get("instruction") or "").strip()
-    inp = str(row.get("input") or "").strip()
-    output = str(row.get("output") or "").strip()
-    if instruction and output:
-        user_text = f"{instruction}\n{inp}".strip() if inp else instruction
-        msgs.append({"role": "user", "content": user_text})
-        msgs.append({"role": "assistant", "content": output})
-        return msgs
-
-    return []
-
-
-def build_sft_data(cfg: DataConfig, max_seq_len: int = ModelConfig.max_seq_len) -> None:
-    os.makedirs(os.path.dirname(cfg.sft_train_ids_bin), exist_ok=True)
-    tok = VietTokenizer(cfg.tokenizer_path)
-
-    all_conversations: List[List[Dict[str, str]]] = []
-
-    # 1. Dữ liệu hội thoại tổng hợp bằng Python rule/template
-    synth_convs = generate_synthetic_sft_conversations(cfg.synthetic_sft_samples)
-    all_conversations.extend(synth_convs)
-    print(f"[SFT] Đã tạo {len(synth_convs):,} hội thoại tổng hợp bằng template/rule.")
-
-    # 2. Tải các dataset hội thoại tiếng Việt từ HuggingFace
-    hf_sft_sources = [
-        ("5CD-AI/Vietnamese-Multi-turn-Chat-Alpaca", "train"),
-        ("bkai-foundation-models/vi-alpaca", "train"),
-        ("5CD-AI/Vietnamese-alpaca-gpt4-gg-translated", "train"),
-    ]
-
-    for repo_id, split in hf_sft_sources:
-        try:
-            print(f"[SFT] Đang tải {repo_id}...")
-            ds = load_dataset(repo_id, split=split)
-            added = 0
-            for row in ds:
-                conv = normalize_hf_chat_row(row)
-                if conv:
-                    all_conversations.append(conv)
-                    added += 1
-            print(f"[SFT] -> Thêm {added:,} mẫu từ {repo_id}")
-        except Exception as e:
-            print(f"[SFT] Cảnh báo không tải được {repo_id}: {e}")
-
-    rng = random.Random(42)
-    rng.shuffle(all_conversations)
-
-    # Tokenize và pad về đúng (N, max_seq_len) để train cực nhanh
-    ids_list: List[np.ndarray] = []
-    labels_list: List[np.ndarray] = []
-
-    for conv in tqdm(all_conversations, desc="Tokenizing SFT"):
-        in_ids, lbls = tok.encode_chat(conv, max_seq_len=max_seq_len)
-        # Bỏ qua mẫu nếu phần trả lời assistant bị cắt hoàn toàn khỏi khung 512 tokens
-        if not any(x != -100 for x in lbls):
-            continue
-        pad_len = max_seq_len - len(in_ids)
-        if pad_len > 0:
-            in_ids = in_ids + [tok.pad_id] * pad_len
-            lbls = lbls + [-100] * pad_len
-        ids_list.append(np.asarray(in_ids, dtype=np.uint16))
-        labels_list.append(np.asarray(lbls, dtype=np.int32))
-
-    total = len(ids_list)
-    val_count = max(500, min(3000, total // 25))
-    train_count = total - val_count
-
-    ids_arr = np.stack(ids_list, axis=0)
-    lbls_arr = np.stack(labels_list, axis=0)
-
-    ids_arr[:train_count].tofile(cfg.sft_train_ids_bin)
-    lbls_arr[:train_count].tofile(cfg.sft_train_labels_bin)
-    ids_arr[train_count:].tofile(cfg.sft_val_ids_bin)
-    lbls_arr[train_count:].tofile(cfg.sft_val_labels_bin)
-
-    print(f"[SFT] Hoàn tất! Train={train_count:,} mẫu, Val={val_count:,} mẫu (seq_len={max_seq_len}).")
+    cleanup_ddp(is_ddp)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["pretrain", "sft", "all"], required=True)
-    parser.add_argument("--target_tokens", type=int, default=DataConfig.target_pretrain_tokens)
-    args = parser.parse_args()
-
-    dcfg = DataConfig()
-    if args.mode in ("pretrain", "all"):
-        build_pretrain_bin(dcfg, target_tokens=args.target_tokens)
-    if args.mode in ("sft", "all"):
-        build_sft_data(dcfg, max_seq_len=ModelConfig.max_seq_len)
+    main()
