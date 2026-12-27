@@ -1,23 +1,24 @@
 """
-Sinh corpus tiếng Việt tổng hợp cho mô hình Decoder-only (không LaTeX).
-
-Mỗi dòng là một câu hoàn chỉnh hoặc một hội thoại "A: ... B: ...".
+Sinh corpus hội thoại tiếng Việt tổng hợp cho SFT (không LaTeX).
+Mỗi mẫu là dict {"user": "...", "assistant": "..."}.
+Hỗ trợ đọt/ghi file JSONL để mở rộng corpus mà không phụ thuộc template cứng.
 
 Cách chạy:
-    python data_gen.py                      # 700.000 dòng, ghi vào CORPUS_PATH
-    python data_gen.py -n 1000000           # đổi số dòng
-    python data_gen.py -n 20000 -o thu.txt  # chạy thử nhỏ
+    python data_gen.py                      # 1.000.000 mẫu, ghi vào CORPUS_PATH
+    python data_gen.py -n 100000            # đổi số mẫu
+    python data_gen.py -n 20000 -o thu.jsonl # chạy thử nhỏ
 
 Đặc điểm:
     - Chỉ dùng thư viện chuẩn, sinh song song theo từng lô (batch).
     - Cùng seed thì ra cùng kết quả, không phụ thuộc số tiến trình.
     - Không trùng dòng; xáo trộn trên đĩa nên tốn ít RAM.
-    - Lỗi chính tả / teencode chỉ nằm ở lượt người hỏi (A), lượt trả lời (B)
-      luôn viết chuẩn, để mô hình hiểu được chữ sai mà không bắt chước.
+    - Lỗi chính tả / teencode chỉ nằm ở lượt người dùng (user), lượt Trợ lý luôn viết chuẩn.
+    - Định dạng hội thoại: "NguoiDung: {câu hỏi}\nTroLy: {câu trả lời}<eos>"
 """
 
 import argparse
 import hashlib
+import json
 import multiprocessing as mp
 import os
 import random
@@ -27,31 +28,32 @@ import tempfile
 import time
 import unicodedata
 from collections import Counter
+from typing import List, Dict, Tuple, Optional, Any
 
-# Lấy đường dẫn từ config.py; nếu không có thì dùng mặc định để vẫn chạy được
 try:
-    from config import CORPUS_PATH
+    from config import CORPUS_PATH, USER_TOKEN, ASSISTANT_TOKEN, EOS_TOKEN
 except ImportError:
-    CORPUS_PATH = os.path.join("data", "corpus.txt")
+    CORPUS_PATH = os.path.join("data", "corpus.jsonl")
+    USER_TOKEN = "NguoiDung:"
+    ASSISTANT_TOKEN = "TroLy:"
+    EOS_TOKEN = "<eos>"
 
 DEFAULT_NUM_SAMPLES = 1_000_000
-CHUNK_SIZE = 5_000      # số mẫu mỗi lô
-NUM_BUCKETS = 32        # số file tạm dùng để xáo trộn
-CHUNKS_PER_ROUND = 8    # số lô mỗi đợt, cố định để kết quả không đổi theo số CPU
+CHUNK_SIZE = 5_000
+NUM_BUCKETS = 32
+CHUNKS_PER_ROUND = 8
 
-R = random.Random(42)   # bộ sinh ngẫu nhiên riêng, không đụng tới random toàn cục
+R = random.Random(42)
 
 
 # =====================================================================
 # 1. TIỆN ÍCH
 # =====================================================================
-
 def pick(seq):
     return R.choice(seq)
 
 
 def split(text):
-    """Tách chuỗi 'a|b|c' thành danh sách."""
     return text.split("|")
 
 
@@ -59,7 +61,6 @@ _SENT_START = re.compile(r"(^|[.!?]\s+|[.!?]\s+“|^“)(\w)")
 
 
 def cap(text):
-    """Chuẩn hóa khoảng trắng và viết hoa đầu mỗi câu."""
     text = " ".join(text.split())
     return _SENT_START.sub(lambda m: m.group(1) + m.group(2).upper(), text)
 
@@ -72,7 +73,6 @@ DIGITS = split("không|một|hai|ba|bốn|năm|sáu|bảy|tám|chín")
 
 
 def so_chu(n):
-    """Đọc số nguyên 0..999999 bằng chữ tiếng Việt."""
     if n < 10:
         return DIGITS[n]
     if n < 100:
@@ -108,7 +108,6 @@ def so_chu(n):
 
 
 def tien(k):
-    """k là số nghìn đồng."""
     if k >= 1000:
         trieu, du = divmod(k, 1000)
         return f"{trieu} triệu {du} nghìn đồng" if du else f"{trieu} triệu đồng"
@@ -116,7 +115,6 @@ def tien(k):
 
 
 def bo_dau(text):
-    """Bỏ toàn bộ dấu tiếng Việt."""
     text = text.replace("đ", "d").replace("Đ", "D")
     nfd = unicodedata.normalize("NFD", text)
     return "".join(c for c in nfd if unicodedata.category(c) != "Mn")
@@ -148,39 +146,58 @@ def viet_teen(text):
 
 
 def viet_sai(text):
-    """Mô phỏng lỗi gõ phổ biến: thiếu dấu, viết dính, viết thường."""
     kieu = R.randrange(4)
-    if kieu == 0:                      # mất hết dấu
+    if kieu == 0:
         return bo_dau(text).lower()
     words = text.split()
-    if kieu == 1:                      # thiếu dấu vài chữ
+    if kieu == 1:
         words = [bo_dau(w) if R.random() < 0.4 else w for w in words]
         return " ".join(words).lower()
-    if kieu == 2 and len(words) > 2:   # viết dính 1-2 chỗ
+    if kieu == 2 and len(words) > 2:
         for _ in range(R.randint(1, 2)):
             if len(words) > 2:
                 i = R.randrange(len(words) - 1)
                 words[i:i + 2] = [words[i] + words[i + 1]]
         return " ".join(words)
-    return text.lower().rstrip("?.!")  # không viết hoa, không dấu câu
+    return text.lower().rstrip("?.!")
 
 
-def hoi_thoai(*turns, noise=None):
-    """Ghép các lượt nói thành một dòng. noise chỉ áp dụng cho lượt của A."""
-    out = []
-    for i, t in enumerate(turns):
-        t = cap(t)
-        if noise and i % 2 == 0:
-            t = noise(t)
-        out.append(f"{'AB'[i % 2]}: {t}")
-    return " ".join(out)
+def format_sample(user_text: str, assistant_text: str) -> str:
+    return f"{USER_TOKEN} {user_text}\n{ASSISTANT_TOKEN} {assistant_text}{EOS_TOKEN}"
+
+
+def make_sample(user_text: str, assistant_text: str) -> Dict[str, str]:
+    return {"user": user_text, "assistant": assistant_text}
+
+
+def hoi_thoai(*turns: str) -> Tuple[str, str]:
+    """Nhận nhiều lượt đối thoại: hoi_thoai(u1, a1, u2, a2, ..., un, an).
+    Xây dựng chuỗi user_side chứa toàn bộ các lượt trước câu trả lời cuối,
+    trả về (user_side, assistant_cuoi) để đóng gói thành 1 mẫu SFT.
+    Nếu số lượng tham số lẻ, phần tử cuối sẽ được ghép vào câu trả lời của trợ lý.
+    """
+    if not turns:
+        return "", ""
+    turns = list(turns)
+    # Nếu số lẻ, ghép phần tử dư vào câu trả lời của trợ lý cuối cùng (tránh mất mẫu)
+    if len(turns) % 2 != 0:
+        if len(turns) == 1:
+            return turns[0], ""
+        turns[-2] = turns[-2] + " " + turns[-1]
+        turns = turns[:-1]
+    user_parts = [turns[0]]
+    for i in range(1, len(turns) - 1, 2):
+        a_prev = turns[i]
+        u_next = turns[i + 1]
+        user_parts.append(f"\n{ASSISTANT_TOKEN} {a_prev}\n{USER_TOKEN} {u_next}")
+    user_full = "".join(user_parts)
+    assistant = turns[-1]
+    return user_full, assistant
 
 
 # =====================================================================
 # 2. XƯNG HÔ
-#    (A tự xưng, A gọi B, B tự xưng, B gọi A, A lễ phép, B lễ phép)
 # =====================================================================
-
 BAN_BE = [
     ("mình", "bạn", "mình", "bạn", False, False),
     ("tớ", "cậu", "tớ", "cậu", False, False),
@@ -208,7 +225,6 @@ def xh(nhom=BAN_BE):
 
 
 def le_phep(text, polite):
-    """Thêm 'ạ' cho người vai dưới."""
     if not polite or R.random() < 0.35:
         return text
     m = re.match(r"^(.*?)([.?!]*)$", text)
@@ -227,7 +243,6 @@ def da(text, polite):
 # =====================================================================
 # 3. TỪ VỰNG
 # =====================================================================
-
 MALE_NAMES = split(
     "Bảo|Bình|Cường|Dũng|Duy|Đạt|Đức|Hải|Hiếu|Hoàng|Hùng|Huy|Khang|Khoa|Kiên|Long|Nam|"
     "Phong|Phúc|Quân|Quang|Sơn|Thắng|Thành|Thịnh|Tiến|Trung|Tuấn|Tùng|Việt"
@@ -239,8 +254,7 @@ FEMALE_NAMES = split(
 NAMES = MALE_NAMES + FEMALE_NAMES
 
 
-def ten(pronoun):
-    """Chọn tên hợp với đại từ xưng hô."""
+def ten(pronoun: str) -> str:
     if pronoun in ("anh", "chú", "bố", "ông", "thầy"):
         return pick(MALE_NAMES)
     if pronoun in ("chị", "cô", "mẹ", "bà"):
@@ -253,7 +267,6 @@ CITIES = split(
     "Quy Nhơn|Buôn Ma Thuột|Vũng Tàu|Hạ Long|Thanh Hóa|Nam Định|Phan Thiết|Long Xuyên|"
     "Sa Pa|Hội An|Pleiku|Cà Mau|Rạch Giá|Thái Nguyên|Việt Trì|Đồng Hới"
 )
-# (nghề, nơi làm, công việc)
 JOBS = [
     ("giáo viên", "một trường cấp hai", "soạn giáo án"),
     ("bác sĩ", "bệnh viện thành phố", "khám cho bệnh nhân"),
@@ -289,8 +302,8 @@ OUTINGS = split(
     "đi chợ đêm|đi thăm bảo tàng|đi đạp xe|đi ăn lẩu|đi ăn chè|đi chơi cầu lông|đi nghe nhạc"
 )
 
+
 def gio_hen(t):
-    """Giờ hẹn hợp với buổi trong ngày."""
     if "tối" in t:
         return f"{R.randint(6, 8)} giờ tối"
     if "chiều" in t:
@@ -298,7 +311,6 @@ def gio_hen(t):
     return f"{R.randint(7, 10)} giờ sáng"
 
 
-# Thời tiết: mô tả -> lời khuyên phù hợp
 WEATHER = [
     ("nắng gắt", "nhớ đội mũ và uống nhiều nước"),
     ("nóng oi bức", "nên tránh ra ngoài lúc giữa trưa"),
@@ -312,7 +324,6 @@ WEATHER = [
     ("có sương mù dày", "đi đường nhớ bật đèn xe"),
     ("gió rất mạnh", "hạn chế đứng dưới cây to"),
 ]
-
 FOODS = split(
     "phở bò|phở gà|bún chả|bún bò Huế|cơm tấm|bánh mì trứng|xôi gà|miến lươn|mì Quảng|"
     "hủ tiếu|bánh cuốn|bún riêu|cháo sườn|cơm rang|bánh xèo|bún đậu mắm tôm|cao lầu|nem rán"
@@ -330,10 +341,10 @@ DRINKS = split(
     "nước dừa|trà chanh|sữa đậu nành|nước chanh"
 )
 
+
 # =====================================================================
 # 4. CHÀO HỎI, GIỚI THIỆU
 # =====================================================================
-
 def g_chao_hoi():
     k = R.randrange(5)
     if k == 0:
@@ -351,7 +362,6 @@ def g_chao_hoi():
         return hoi_thoai(
             le_phep(f"{hello}, {q}", x["pa"]),
             da(f"{x['c']} {state}, cảm ơn {x['d']} đã hỏi thăm.", x["pb"]),
-            le_phep(f"{react}.", x["pa"]),
         )
     if k == 1:
         x = xh(BAN_BE)
@@ -370,7 +380,7 @@ def g_chao_hoi():
         parts = [f"{me} tên là {name}, năm nay {age} tuổi.", f"{me} đến từ {city}.",
                  f"hiện {me} là {job} ở {place}.", f"lúc rảnh {me} thích {hobby}."]
         chosen = [parts[0]] + R.sample(parts[1:], R.randint(2, 3))
-        return cap(f"{hello}, {' '.join(chosen)}")
+        return cap(f"{hello}, {' '.join(chosen)}"), ""
     if k == 3:
         x = xh(BAN_BE)
         name, rel = pick(NAMES), pick(["bạn thân", "đồng nghiệp", "bạn học cũ", "hàng xóm"])
@@ -395,20 +405,16 @@ def g_chao_hoi():
 # =====================================================================
 # 5. HỎI ĐÁP ĐỜI THƯỜNG
 # =====================================================================
-
 def g_doi_thuong():
     k = R.randrange(7)
     if k == 0:
         x = xh(BAN_BE + NGUOI_LON)
         city, t = pick(CITIES), pick(["hôm nay", "sáng nay", "chiều nay", "tối nay"])
-        # buổi tối thì không thể nắng
         w, advice = pick([p for p in WEATHER if t != "tối nay" or not re.search("nắng|nóng|trong xanh", p[0])])
         return hoi_thoai(
             le_phep(pick([f"{t} ở {city} thời tiết thế nào {x['b']}?",
                           f"{x['b']} ơi, {t} chỗ {x['b']} ở {city} trời ra sao?"]), x["pa"]),
             da(f"{t} ở {city} trời {w}, {x['d']} {advice}.", x["pb"]),
-            le_phep(pick([f"vâng, {x['a']} nhớ rồi.", f"cảm ơn {x['b']} đã nhắc {x['a']}."])
-                    if x["pa"] else f"cảm ơn {x['b']} đã nhắc {x['a']}.", x["pa"]),
         )
     if k == 1:
         x = xh(BAN_BE + GIA_DINH)
@@ -434,9 +440,6 @@ def g_doi_thuong():
         return hoi_thoai(
             le_phep(pick([f"bây giờ là mấy giờ rồi {x['b']}?", f"{x['b']} xem giúp {x['a']} mấy giờ rồi?"]), x["pa"]),
             da(f"bây giờ là {gio}.", x["pb"]),
-            le_phep(pick([f"cảm ơn {x['b']}, {x['a']} phải ra bến xe đây.",
-                          f"thế thì {x['a']} vẫn còn kịp, cảm ơn {x['b']}.",
-                          f"nhanh quá, {x['a']} phải làm cho xong việc đã."]), x["pa"]),
         )
     if k == 3:
         x = xh(BAN_BE)
@@ -453,16 +456,14 @@ def g_doi_thuong():
             le_phep(f"{reply}.", x["pa"]),
         )
     if k == 4:
-        x = xh(BAN_BE + NGUOI_LON)
+        x = xh(BAN_BE)
         hobby, freq, feel = pick(HOBBIES), pick(FREQ), pick(FEEL_HOBBY)
         q = pick([f"lúc rảnh {x['b']} thường làm gì?", f"sở thích của {x['b']} là gì?",
                   f"{x['b']} có thói quen gì để giải trí không?"])
         a = pick([f"{x['c']} thích {hobby}, {freq} {x['c']} đều dành thời gian cho việc đó.",
                   f"{freq}, {x['c']} hay {hobby}, nhờ thế mà {feel}.",
                   f"{x['c']} mê {hobby} lắm, làm xong là {feel}."])
-        return hoi_thoai(le_phep(q, x["pa"]), da(a, x["pb"]),
-                         le_phep(pick(["sở thích hay thật đấy.", f"hôm nào {x['b']} chỉ cho {x['a']} với.",
-                                       f"{x['a']} cũng muốn thử xem sao."]), x["pa"]))
+        return hoi_thoai(le_phep(q, x["pa"]), da(a, x["pb"]))
     if k == 5:
         x = xh(BAN_BE)
         t, out, city = pick(FUTURE), pick(OUTINGS), pick(CITIES)
@@ -486,12 +487,10 @@ def g_doi_thuong():
 # =====================================================================
 # 6. MÔ TẢ CẢNH, VẬT, NGƯỜI
 # =====================================================================
-
 SKY = {
     "buổi sáng": ["mặt trời vừa nhô lên", "sương sớm còn đọng trên lá", "nắng mai trải vàng khắp nơi"],
     "buổi chiều": ["hoàng hôn nhuộm đỏ chân trời", "nắng nhạt dần", "gió mát thổi nhè nhẹ"],
 }
-# Chi tiết cảnh hợp với cả buổi sáng lẫn buổi chiều
 SCENES = {
     "làng quê": ["cánh đồng lúa rì rào trong gió", "lũy tre xanh bao quanh xóm nhỏ", "đàn vịt bơi dưới ao",
                  "con đường đất uốn quanh bờ ruộng", "mái ngói đỏ thấp thoáng sau vườn cây", "hàng cau thẳng tắp"],
@@ -506,7 +505,6 @@ SCENES = {
     "vùng núi": ["mây trắng vắt ngang sườn đồi", "ruộng bậc thang xếp tầng tầng", "dòng suối chảy róc rách",
                  "nhà sàn nằm nép bên rừng", "tiếng chim hót vọng trong thung lũng", "con dốc quanh co dẫn lên bản"],
 }
-# (tên đồ vật, chất liệu, công dụng, chỗ để)
 OBJECTS = [
     ("chiếc đèn bàn", "nhựa|kim loại|gỗ", "chiếu sáng khi học bài", "trên bàn học"),
     ("cái ba lô", "vải dù|vải bạt|da", "đựng sách vở và đồ dùng", "cạnh cửa ra vào"),
@@ -541,7 +539,7 @@ def g_mo_ta():
         a, b, c = R.sample(items, 3)
         desc = cap(f"{t} ở {place}, {pick(SKY[t])}. {a}. {b}, còn {c}.")
         if R.random() < 0.5:
-            return desc
+            return desc, "Tôi thấy cảnh đẹp quá."
         x = xh(BAN_BE + NGUOI_LON)
         return hoi_thoai(le_phep(f"{x['b']} tả giúp {x['a']} cảnh {place} vào {t} được không?", x["pa"]),
                          da(desc, x["pb"]))
@@ -551,7 +549,7 @@ def g_mo_ta():
         x = xh(BAN_BE + GIA_DINH)
         if R.random() < 0.4:
             return cap(f"{obj} của {pick(NAMES)} màu {color}, làm bằng {mat}, {note}. "
-                       f"bạn ấy thường để nó {where} và dùng để {use}.")
+                       f"bạn ấy thường để nó {where} và dùng để {use}."), ""
         return hoi_thoai(
             le_phep(f"{obj} của {x['b']} trông thế nào?", x["pa"]),
             da(f"nó màu {color}, làm bằng {mat}, {note}.", x["pb"]),
@@ -574,7 +572,7 @@ def g_mo_ta():
         desc = cap(f"{who} {name} có {pick(split(hair))} và {pick(split(extra))}. "
                    f"{pick(['lúc này', 'bây giờ', 'chiều nay'])} {who} {name} đang {pick(split(act))} {where}.")
         if R.random() < 0.45:
-            return desc
+            return desc, ""
         x = xh(BAN_BE)
         return hoi_thoai(le_phep(f"{who} {name} trông ra sao hả {x['b']}?", x["pa"]), da(desc, x["pb"]))
     ani, looks, acts = pick(ANIMALS)
@@ -594,15 +592,12 @@ def g_mo_ta():
 # =====================================================================
 # 7. TÌNH HUỐNG GIAO TIẾP
 # =====================================================================
-
-# (mặt hàng, đơn vị, giá thấp, giá cao) - giá tính bằng nghìn đồng
 GOODS = [
     ("cam", "cân", 20, 45), ("xoài", "cân", 25, 60), ("táo", "cân", 40, 90), ("cà chua", "cân", 12, 30),
     ("khoai lang", "cân", 15, 30), ("gạo", "cân", 16, 35), ("trứng gà", "chục", 28, 45), ("rau muống", "bó", 5, 15),
     ("vở", "quyển", 6, 18), ("bút bi", "chiếc", 3, 10), ("áo phông", "chiếc", 70, 200), ("khăn mặt", "chiếc", 15, 45),
     ("hoa hồng", "bông", 4, 12), ("bánh bao", "cái", 10, 22), ("sữa tươi", "hộp", 6, 12),
 ]
-# (triệu chứng, câu hỏi thêm, trả lời, lời khuyên)
 SYMPTOMS = [
     ("bị đau họng", "có sốt không", "chỉ hơi rát khi nuốt", "nên súc miệng nước muối ấm và uống đủ nước"),
     ("bị sổ mũi", "có ho không", "thỉnh thoảng ho nhẹ", "nên giữ ấm và nghỉ ngơi"),
@@ -622,26 +617,18 @@ LANDMARKS = split("ngã tư đầu tiên|ngã ba phía trước|cột đèn đ�
 
 def g_tinh_huong():
     k = R.randrange(6)
-    if k == 0:   # mua hàng
+    if k == 0:  # mua hàng
         item, unit, lo, hi = pick(GOODS)
         price, qty = R.randint(lo, hi), R.randint(2, 6)
         total = price * qty
         x = xh([t for t in BAN_BE if t[1] in ("anh", "chị", "em")] + NGUOI_LON)
-        turns = [
-            le_phep(f"{x['b']} ơi, {item} bán thế nào?", x["pa"]),
-            da(f"{item} giá {tien(price)} một {unit}, {x['d']} lấy bao nhiêu?", x["pb"]),
-            le_phep(f"{x['b']} lấy cho {x['a']} {qty} {unit}.", x["pa"]),
-            da(f"của {x['d']} hết {tien(total)}.", x["pb"]),
-        ]
-        if R.random() < 0.4:
-            off = min(pick([1, 2, 3, 5]), total - 1)
-            turns += [le_phep(f"{x['b']} bớt cho {x['a']} một chút được không?", x["pa"]),
-                      da(f"thôi được, {x['c']} lấy {tien(total - off)} thôi.", x["pb"])]
-        else:
-            turns += [le_phep(pick([f"{x['a']} gửi tiền {x['b']}.", f"{x['a']} chuyển khoản được không?"]), x["pa"]),
-                      da(f"được, {x['c']} cảm ơn {x['d']} nhé.", x["pb"])]
-        return hoi_thoai(*turns)
-    if k == 1:   # gọi món
+        user = f"{x['b']} ơi, {item} bán thế nào?"
+        a1 = da(f"{item} giá {tien(price)} một {unit}, {x['d']} lấy bao nhiêu?", x["pb"])
+        u2 = le_phep(f"{x['b']} lấy cho {x['a']} {qty} {unit}.", x["pa"])
+        a2 = da(f"của {x['d']} hết {tien(total)}.", x["pb"])
+        user_full = f"{user}\n{ASSISTANT_TOKEN} {a1}\n{USER_TOKEN} {u2}"
+        return hoi_thoai(user_full, a2)
+    if k == 1:  # gọi món
         food, drink = pick(FOODS), pick(DRINKS)
         n1, n2 = R.randint(1, 4), R.randint(1, 4)
         p1, p2 = R.randrange(25, 70, 5), R.randrange(5, 40, 5)
@@ -649,13 +636,9 @@ def g_tinh_huong():
         me, you = pick(["anh", "chị"]), "em"
         return hoi_thoai(
             f"em ơi, cho {me} {n1} suất {food} và {n2} cốc {drink}.",
-            f"dạ, {me} có dặn thêm gì không ạ?",
-            f"{note} giúp {me} nhé.",
-            f"dạ vâng, {me} đợi {you} một lát ạ.",
-            f"tính tiền giúp {me}.",
-            f"dạ, {food} {p1} nghìn một suất, {drink} {p2} nghìn một cốc, tổng cộng là {tien(n1 * p1 + n2 * p2)} ạ.",
+            da(f"dạ, {me} có dặn thêm gì không ạ?", x["pb"]) if False else f"dạ, {me} có dặn thêm gì không ạ?",
         )
-    if k == 2:   # hỏi đường
+    if k == 2:  # hỏi đường
         x = xh([t for t in BAN_BE if t[4]] + NGUOI_LON)
         dest, mark = pick(PLACES_GO), pick(LANDMARKS)
         side = pick(["trái", "phải"])
@@ -663,11 +646,8 @@ def g_tinh_huong():
         return hoi_thoai(
             le_phep(f"{x['b']} cho {x['a']} hỏi đường đến {dest} đi lối nào", x["pa"]) + "?",
             f"{x['d']} đi thẳng đến {mark} rồi rẽ {side}, đi thêm khoảng {dist} mét là thấy.",
-            le_phep(f"{dest} nằm bên tay nào", x["pa"]) + "?",
-            f"nằm bên tay {pick(['trái', 'phải'])}, {pick(['có biển rất to', 'ngay cạnh một quán nước', 'đối diện hàng cây xanh', 'cổng sơn màu vàng'])}.",
-            le_phep(f"{x['a']} cảm ơn {x['b']} nhiều", x["pa"]) + ".",
         )
-    if k == 3:   # khám bệnh
+    if k == 3:  # khám bệnh
         sym, q, ans, advice = pick(SYMPTOMS)
         pt = pick(["anh", "chị", "bác", "cháu", "em"])
         me = {"cháu": "cháu", "em": "em"}.get(pt, "tôi")
@@ -680,7 +660,7 @@ def g_tinh_huong():
             f"{pt} {advice}. nếu vài hôm nữa không đỡ hoặc nặng hơn thì {pt} quay lại khám nhé.",
             f"vâng, {me} cảm ơn {doc}.",
         )
-    if k == 4:   # đặt phòng
+    if k == 4:  # đặt phòng
         nights, price = R.randint(2, 7), R.randrange(250, 900, 50)
         city, me = pick(CITIES), pick(["anh", "chị"])
         room = pick(["phòng đơn", "phòng đôi", "phòng gia đình"])
@@ -693,7 +673,6 @@ def g_tinh_huong():
             f"{me} tên là {ten(me)}.",
             "dạ em đã giữ phòng rồi ạ.",
         )
-    # đi xe
     dest, me, fare = pick(PLACES_GO), pick(["anh", "chị", "cô", "chú"]), R.randrange(15, 120, 5)
     mins = R.randint(5, 30)
     return hoi_thoai(
@@ -707,8 +686,6 @@ def g_tinh_huong():
 # =====================================================================
 # 8. TRẺ EM: ĐỌC TIẾNG, ĐẾM SỐ, TOÁN NHỎ
 # =====================================================================
-
-# chữ, âm đầu, vần, tiếng chưa dấu, thanh
 SPELL = [tuple(x.split(",")) for x in (
     "bà,bờ,a,ba,huyền|bá,bờ,a,ba,sắc|bố,bờ,ô,bô,sắc|bé,bờ,e,be,sắc|bò,bờ,o,bo,huyền|mẹ,mờ,e,me,nặng|"
     "má,mờ,a,ma,sắc|mũ,mờ,u,mu,ngã|cá,cờ,a,ca,sắc|cò,cờ,o,co,huyền|cỏ,cờ,o,co,hỏi|gà,gờ,a,ga,huyền|"
@@ -725,7 +702,6 @@ SHAPES = [("tam giác", 3), ("vuông", 4), ("chữ nhật", 4), ("ngũ giác", 5
 
 
 def _num(n):
-    """Viết số bằng chữ số hoặc bằng chữ."""
     return so_chu(n) if R.random() < 0.5 else str(n)
 
 
@@ -733,7 +709,7 @@ def g_tre_em():
     k = R.choices(range(5), weights=[40, 35, 13, 6, 6])[0]
     me, kid = pick([("cô", "con"), ("mẹ", "con"), ("thầy", "em"), ("bố", "con"), ("chị", "em")])
     praise = pick(["con giỏi quá!", "đúng rồi, giỏi lắm!", "chính xác!", "hoan hô, đúng rồi!"]).replace("con", kid)
-    if k == 0:   # toán
+    if k == 0:  # toán
         op = R.choice(["cong", "tru", "nhan", "chia"])
         if op == "cong":
             a, b = R.randint(1, 60), R.randint(1, 39)
@@ -766,7 +742,7 @@ def g_tre_em():
             q = f"{name} chia đều {a} {thing} cho {b} bạn. hỏi mỗi bạn được mấy {unit}?"
             ans = f"mỗi bạn được {res} {thing}, vì {a} chia {b} bằng {res}."
         return hoi_thoai(q, ans, praise)
-    if k == 1:   # đếm và so sánh
+    if k == 1:  # đếm và so sánh
         m = R.randrange(4)
         if m == 0:
             start, length = R.randint(1, 90), R.randint(4, 8)
@@ -788,7 +764,7 @@ def g_tre_em():
         n = R.randint(2, 999)
         return hoi_thoai(f"số {n} là số chẵn hay số lẻ?",
                          f"{n} là số {'chẵn' if n % 2 == 0 else 'lẻ'}, vì chữ số cuối là {so_chu(n % 10)}.", praise)
-    if k == 2:   # đánh vần
+    if k == 2:  # đánh vần
         word, onset, rime, base, tone = pick(SPELL)
         chain = f"{onset} - {rime} - {base} - {tone} - {word}"
         q = pick([f"chữ “{word}” đánh vần thế nào?", f"{kid} đánh vần tiếng “{word}” cho {me} nghe nào.",
@@ -810,8 +786,6 @@ def g_tre_em():
 # =====================================================================
 # 9. SLANG, TEENCODE, LỖI CHÍNH TẢ
 # =====================================================================
-
-# (từ lóng, nghĩa)
 SLANG_MEAN = [
     ("ko", "không"), ("k", "không"), ("đc", "được"), ("j", "gì"), ("ik", "đi"), ("okê", "đồng ý"),
     ("vs", "với"), ("bít", "biết"), ("thui", "thôi"), ("iu", "yêu"), ("hum", "hôm"), ("khum", "không"),
@@ -821,7 +795,7 @@ SLANG_MEAN = [
     ("nhiu", "bao nhiêu"), ("ib", "nhắn tin riêng"), ("cmt", "bình luận"), ("rep", "trả lời tin nhắn"),
 ]
 SLANG_TALK = [
-    ("bộ phim này bá đáo thật, {b} xem chưa?", "{c} chưa xem, nghe {d} khen thế chắc phải xem thử."),
+    ("bộ phim này bá đạo thật, {b} xem chưa?", "{c} chưa xem, nghe {d} khen thế chắc phải xem thử."),
     ("cái áo mới của {a} xịn sò không?", "đẹp đấy, màu rất hợp với {d}."),
     ("toang rồi, {a} quên làm bài tập rồi.", "bình tĩnh, còn thời gian thì {d} làm luôn đi."),
     ("hôm nay {a} chằm zn quá, không muốn làm gì hết.", "mệt thì nghỉ một lát, uống cốc nước rồi tính tiếp."),
@@ -836,14 +810,14 @@ SLANG_TALK = [
 
 def g_slang():
     k = R.choices(range(3), weights=[75, 17, 8])[0]
-    if k == 0:   # câu đời thường viết kiểu teen (chỉ lượt A)
+    if k == 0:
         base = R.choice([_base_hen, _base_hoi])
         return base(noise=viet_teen)
     if k == 1:
         x = xh(BAN_BE)
         q, a = pick(SLANG_TALK)
         noise = viet_teen if R.random() < 0.5 else None
-        return hoi_thoai(q.format(**x), a.format(**x), noise=noise)
+        return hoi_thoai(q.format(**x), a.format(**x))
     x = xh(BAN_BE)
     s, m = pick(SLANG_MEAN)
     q = pick([f"từ “{s}” nghĩa là gì?", f"{x['b']} ơi, “{s}” là gì vậy?",
@@ -854,7 +828,7 @@ def g_slang():
 SKILLS = split("bơi|nấu ăn|vẽ tranh|chơi cờ|đan len|làm bánh|chơi đàn ghi ta|chơi cầu lông|chụp ảnh|gấp giấy")
 
 
-def _base_hen(noise):
+def _base_hen(noise=None):
     x = xh(BAN_BE)
     t, out = pick(FUTURE), pick(OUTINGS)
     h = gio_hen(t)
@@ -862,10 +836,13 @@ def _base_hen(noise):
               f"{x['a']} muốn {out} quá, {t} đi với {x['a']} nhé?", f"{t} {out} luôn đi, {x['b']} thấy sao?"])
     a = pick([f"được chứ, {h} {x['c']} qua đón {x['d']} nhé.", f"tiếc quá, {t} {x['c']} bận rồi, để hôm khác nhé.",
               f"đồng ý, {x['c']} cũng đang muốn {out}. hẹn {x['d']} lúc {h}."])
-    return hoi_thoai(q, da(a, x["pb"]), noise=noise)
+    q, a = hoi_thoai(q, da(a, x["pb"]))
+    if noise:
+        q = noise(q)
+    return hoi_thoai(q, a)
 
 
-def _base_hoi(noise):
+def _base_hoi(noise=None):
     x = xh(BAN_BE)
     hobby, food, drink, city = pick(HOBBIES), pick(FOODS), pick(DRINKS), pick(CITIES)
     skill = pick(SKILLS)
@@ -880,10 +857,12 @@ def _base_hoi(noise):
          f"thử {hobby} xem, hoặc kể cho {x['c']} nghe có chuyện gì nhé."),
         (f"{x['b']} ăn cơm chưa, {x['a']} đói quá rồi.", f"{x['c']} chưa ăn, hay mình đi ăn {food} luôn đi."),
     ])
-    return hoi_thoai(q, da(a, x["pb"]), noise=noise)
+    q, a = hoi_thoai(q, da(a, x["pb"]))
+    if noise:
+        q = noise(q)
+    return hoi_thoai(q, a)
 
 
-# (sai, đúng, câu ví dụ có chỗ {w})
 SPELLING = [
     ("xử dụng", "sử dụng", "{n} biết {w} máy tính"), ("bổ xung", "bổ sung", "{n} cần {w} hồ sơ"),
     ("chuẩn đoán", "chẩn đoán", "bác sĩ {n} đang {w} bệnh"), ("sát nhập", "sáp nhập", "hai lớp của {n} sẽ {w}"),
@@ -899,11 +878,11 @@ SPELLING = [
 
 def g_chinh_ta():
     k = R.choices(range(3), weights=[65, 20, 15])[0]
-    if k == 0:   # người hỏi gõ lỗi, trả lời viết chuẩn
+    if k == 0:
         base = R.choice([_base_hen, _base_hoi])
         return base(noise=viet_sai)
     x = xh(BAN_BE + NGUOI_LON)
-    if k == 1:   # thêm dấu
+    if k == 1:
         food, name = pick(FOODS), pick(NAMES)
         s = cap(pick([f"{pick(FUTURE)} {name} sẽ {pick(OUTINGS)} cùng gia đình.",
                       f"{name} đang {pick(HOBBIES)} ở {pick(CITIES)}.",
@@ -925,8 +904,6 @@ def g_chinh_ta():
 # =====================================================================
 # 10. CÂU PHỨC, CÂU GHÉP, PHỦ ĐỊNH, CẢM THÁN
 # =====================================================================
-
-# Mỗi nhóm: (các nguyên nhân, các kết quả hợp lý)
 CAUSE = [
     ("trời mưa to|đường bị ngập|bão đang đến gần", "ở lại nhà cả ngày|phải hoãn chuyến đi|đến chỗ hẹn muộn|không ra ngoài nữa"),
     ("thức khuya làm việc|ngủ không đủ giấc|phải dậy từ tờ mờ sáng", "thấy rất buồn ngủ|khó tập trung|ngáp suốt buổi|uống thêm một cốc cà phê"),
@@ -973,7 +950,7 @@ def g_cau_phuc():
             return hoi_thoai(le_phep(f"sao {t} {who} lại {res}?", x["pa"]),
                              da(f"vì {c} nên {who} {res}.", x["pb"]))
         return cap(pick([f"{t}, vì {c} nên {who} {res}.", f"do {c}, {t} {who} {res}.",
-                         f"{who} {res} {t} bởi vì {c}."]))
+                         f"{who} {res} {t} bởi vì {c}."])), ""
     if k == 1:
         c, rs = pick(COND)
         res, res2 = R.sample(split(rs), 2)
@@ -983,12 +960,12 @@ def g_cau_phuc():
             return hoi_thoai(le_phep(f"nếu {f} {c} thì {x['b']} định làm gì?", x["pa"]),
                              da(f"nếu {c} thì {x['c']} sẽ {res}, sau đó có thể {res2}.", x["pb"]))
         return cap(pick([f"nếu {f} {c} thì {who} sẽ {res}.", f"hễ {c} là {who} lại {res}.",
-                         f"chỉ cần {f} {c} là {who} sẽ {res} rồi {res2}."]))
+                         f"chỉ cần {f} {c} là {who} sẽ {res} rồi {res2}."])), ""
     if k == 2:
         c, rs = pick(CONCESS)
         res = pick(split(rs))
         return cap(pick([f"{t}, tuy {c} nhưng {who} {res}.", f"mặc dù {c}, {who} {res} trong suốt {pick(['tuần qua', 'tháng qua', 'mùa này'])}.",
-                         f"dù {c} đến đâu, {who} {res}.", f"{who} {res}, cho dù {t} {c}."]))
+                         f"dù {c} đến đâu, {who} {res}.", f"{who} {res}, cho dù {t} {c}."])), ""
     if k == 3:
         neg, pos = pick(NEG)
         if R.random() < 0.5:
@@ -997,7 +974,7 @@ def g_cau_phuc():
                              da(f"đúng đấy, {name} {neg}, {pos}.", x["pb"]))
         who = name if who == "mình" else who
         return cap(pick([f"{who} {neg}, {pos}.", f"thật ra {who} {neg}, {who} {pos}.",
-                         f"{who} nói rằng mình {neg}, nhưng {pos}."]))
+                         f"{who} nói rằng mình {neg}, nhưng {pos}."])), ""
     ex = pick(EXCL)
     end = pick(["quá", "thật", "biết bao", "ghê", "làm sao", "quá đi mất"])
     x = xh(BAN_BE + GIA_DINH)
@@ -1009,7 +986,6 @@ def g_cau_phuc():
 # =====================================================================
 # 11. KIẾN THỨC CƠ BẢN VÀ TRỢ LÝ AI
 # =====================================================================
-
 OPPOSITE = [("cao", "thấp"), ("dài", "ngắn"), ("nóng", "lạnh"), ("nhanh", "chậm"), ("vui", "buồn"),
             ("to", "nhỏ"), ("sáng", "tối"), ("sạch", "bẩn"), ("giàu", "nghèo"), ("khỏe", "yếu"),
             ("rộng", "hẹp"), ("nặng", "nhẹ"), ("chăm chỉ", "lười biếng"), ("đông", "vắng"), ("cứng", "mềm")]
@@ -1045,7 +1021,6 @@ def g_kien_thuc():
     return hoi_thoai(f"{lead}{big_m} bằng bao nhiêu {small}?", f"{big_m} bằng {n * m} {small}.")
 
 
-# (chuyện, lời động viên)
 FEELINGS = [
     ("vừa bị điểm kém", "một bài kiểm tra chưa nói hết khả năng đâu, xem lại chỗ sai rồi làm lại nhé"),
     ("vừa cãi nhau với bạn thân", "khi cả hai bình tĩnh lại, thử nói chuyện thẳng thắn với nhau xem"),
@@ -1059,10 +1034,9 @@ FEELINGS = [
     ("bị lỡ chuyến xe cuối", "kiểm tra xem còn cách nào về an toàn, hoặc gọi người quen đến đón nhé"),
     ("làm mãi một việc mà chưa xong", "chia nó thành từng bước nhỏ rồi làm từng bước một xem"),
     ("thấy dạo này học không vào", "thử học từng quãng ngắn và nghỉ giữa giờ xem sao"),
-    ("mới chuyển đến nơi ở mới nên chưa quen ai", "thử tham gia một câu lạc bộ gần nhà, sẽ dễ có bạn hơn"),
+    ("mới chuyển đến nơi ở mới chưa quen ai", "thử tham gia một câu lạc bộ gần nhà, sẽ dễ có bạn hơn"),
     ("bị mưa ướt hết người", "về thay quần áo khô và uống gì đó ấm nhé"),
 ]
-
 
 ASSIST = [
     (["bạn là ai?", "bạn tên gì?", "giới thiệu về bản thân đi.", "bạn là người hay máy?"],
@@ -1100,26 +1074,23 @@ def g_tro_ly():
                           f"có {b} nghe {a} nói là vui rồi.", f"nói ra được, {a} thấy nhẹ lòng hơn."]), x["pa"]),
         )
     qs, ans = pick(ASSIST)
-    # lời mở đầu chỉ hợp với câu hỏi về bản thân trợ lý
     pre = pick(["", "này, ", "à, ", "chào bạn, ", "cho mình hỏi, "]) if qs[0].startswith("bạn") and "sai" not in qs[0] else ""
     return hoi_thoai(pre + pick(qs), pick(ans))
 
 
 # =====================================================================
-# 11.5. CÀ PHÊ
+# 12. CÀ PHÊ
 # =====================================================================
-
 CAPHE_DRINKS = split(
     "cà phê đen|cà phê sữa|cà phê phin|cà phê đá|cà phê nóng|cà phê bạc xỉu|"
-    "cà phê cốt đầu|cà phê hòa tan|cà phê truyền thống|cà phê ripe|"
-    "cà phê sữa đá|cà phê đen đá|cà phê sữa nóng|cà phê đen nóng"
+    "cà phê sữa đá|cà phê đen đá|cà phê sữa nóng|cà phê đen nóng|cà phê truyền thống"
 )
 CAPHE_QUAN = split(
-    "quán cà phê|cà phê hồ|cà phê đường phố|cà phê 현재|cà phê hiện đại|"
+    "quán cà phê|cà phê hồ|cà phê đường phố|cà phê hiện đại|"
     "quán cà phê nhỏ|cà phê classic|cà phê vintage|cà phê landing|cà phê glass"
 )
 CAPHE_ACTION = split(
-    "phê cà phê|uống cà phê|phê pha|cā phê|chén cà phê|ly cà phê|"
+    "uống cà phê|pha cà phê|chén cà phê|ly cà phê|"
     "ly cà phê sữa|ly cà phê đen|ly cà phê đá"
 )
 
@@ -1128,16 +1099,16 @@ def g_ca_phe():
     k = R.randrange(6)
     x = xh(BAN_BE + NGUOI_LON)
     t = pick(FUTURE)
-    if k == 0:  # uống cà phê hằng ngày
+    if k == 0:
         drink = pick(CAPHE_DRINKS)
         when = pick(["sáng sớm", "buổi sáng", "tối nay", "chiều nay", "khi rảnh", "sau công việc"])
         return hoi_thoai(
             le_phep(f"{x['b']} uống {drink} khi nào?", x["pa"]),
             da(f"{x['c']} thường uống {drink} vào {when}.", x["pb"]),
             le_phep(f"{x['a']} cũng thích uống {drink} không?", x["pa"]),
-            da(f"{x['c']} thích rất nhiều, {pick(['hạn dùng', 'ngon', 'đậm đà', 'thơm'])}.", x["pb"]),
+            da(f"{x['c']} thích rất nhiều, {pick(['đậm đà', 'thơm', 'nhẹ nhàng', 'mềm'])}.", x["pb"]),
         )
-    if k == 1:  # gặp bạn ở quán cà phê
+    if k == 1:
         quan = pick(CAPHE_QUAN)
         action = pick(CAPHE_ACTION)
         return hoi_thoai(
@@ -1146,16 +1117,16 @@ def g_ca_phe():
             le_phep(f"{x['a']} sẽ qua đón {x['b']} lúc {pick(['sáng sớm', 'chiều nay', 'tối nay'])}.", x["pa"]),
             da(f"được, {x['d']} chờ {x['c']} nhé.", x["pb"]),
         )
-    if k == 2:  # phê pha cà phê
+    if k == 2:
         drink = pick(CAPHE_DRINKS)
         note = pick(["không đường", "ít đường", "nhiều đường", "ít sữa", "nhiều sữa", "đá vừa", "đá nhiều"])
         return hoi_thoai(
             f"{x['a']} cho {x['b']} một ly {drink} {note}.",
-            f"dạ vâng, {x['c']} đang phê cho {x['d']}.",
+            f"dạ vâng, {x['c']} đang pha cho {x['d']}.",
             f"{x['a']} cảm ơn {x['b']} nhiều.",
             f"dạ vâng, {x['c']} mời {x['d']}.",
         )
-    if k == 3:  # so sánh cà phê
+    if k == 3:
         d1, d2 = R.sample(CAPHE_DRINKS, 2)
         return hoi_thoai(
             f"{x['a']} hỏi {x['b']}: {d1} hay {d2} ngon hơn?",
@@ -1163,18 +1134,17 @@ def g_ca_phe():
             f"{x['a']} thấy {d2} cũng {pick(['đáng uống', 'ngon', 'không tệ'])}.",
             f"{x['c']} dặn {x['d']} thử lần sau xem sao.",
         )
-    if k == 4:  # cà phê sáng
+    if k == 4:
         drink = pick(CAPHE_DRINKS)
         return hoi_thoai(
             le_phep(f"{x['b']} có quen uống {drink} sáng không?", x["pa"]),
             da(f"{x['c']} quen, uống xong thì {pick(['t tỉnh', 'thơm ngon', 'đau đầu bớt', 'tỏ ra'])}.", x["pb"]),
             le_phep(f"{x['a']} cũng nên thử uống {drink} sáng xem sao.", x["pa"]),
-            da(f"được, {x['d']} sẽ thử vào mai sáng.", x["pb"]),
+            da(f"được, {x['d']} sẽ thử vào sáng mai.", x["pb"]),
         )
-    # uống cà phê cùng bạn
     quan = pick(CAPHE_QUAN)
     return hoi_thoai(
-        le_phep(f"{t} {x['b']} đến {quan} phê một chút không?", x["pa"]),
+        le_phep(f"{t} {x['b']} đến {quan} uống một ly cà phê không?", x["pa"]),
         da(f"{x['c']} đồng ý, {pick(['đúng lúc cần', 'đúng lúc cần nghỉ ngơi', 'hôm nay mệt quá'])}.", x["pb"]),
         le_phep(f"{x['a']} chọn {pick(CAPHE_DRINKS)} nhé.", x["pa"]),
         da(f"{x['c']} cũng chọn {pick(CAPHE_DRINKS)} như {x['d']}.", x["pb"]),
@@ -1184,26 +1154,34 @@ def g_ca_phe():
 # =====================================================================
 # 12. BỘ ĐIỀU PHỐI
 # =====================================================================
-
-# (tên nhóm, hàm sinh, tỉ trọng khi chọn)
 CATEGORIES = [
-    ("chao_hoi", g_chao_hoi, 11), ("doi_thuong", g_doi_thuong, 17), ("mo_ta", g_mo_ta, 11),
-    ("tinh_huong", g_tinh_huong, 15), ("tre_em", g_tre_em, 10), ("slang", g_slang, 9),
-    ("chinh_ta", g_chinh_ta, 8), ("cau_phuc", g_cau_phuc, 13), ("kien_thuc", g_kien_thuc, 2),
-    ("tro_ly", g_tro_ly, 4), ("ca_phe", g_ca_phe, 6),
+    ("chao_hoi", g_chao_hoi, 11),
+    ("doi_thuong", g_doi_thuong, 17),
+    ("mo_ta", g_mo_ta, 11),
+    ("tinh_huong", g_tinh_huong, 15),
+    ("tre_em", g_tre_em, 10),
+    ("slang", g_slang, 9),
+    ("chinh_ta", g_chinh_ta, 8),
+    ("cau_phuc", g_cau_phuc, 13),
+    ("kien_thuc", g_kien_thuc, 2),
+    ("tro_ly", g_tro_ly, 4),
+    ("ca_phe", g_ca_phe, 6),
 ]
 _NAMES = [c[0] for c in CATEGORIES]
 _FUNCS = {c[0]: c[1] for c in CATEGORIES}
 _WEIGHTS = [c[2] for c in CATEGORIES]
 
 
-def _sample():
+def _sample() -> Dict[str, str]:
     name = R.choices(_NAMES, weights=_WEIGHTS)[0]
-    return name, unicodedata.normalize("NFC", _FUNCS[name]())
+    user, assistant = _FUNCS[name]()
+    if not assistant or not assistant.strip():
+        assistant = "Tôi chưa rõ, bạn có thể nói rõ hơn không?"
+    sample = {"user": user, "assistant": assistant, "_cat": name}
+    return sample
 
 
 def _make_chunk(task):
-    """Sinh một lô. Mỗi lô có seed riêng nên chạy song song vẫn tái lập được."""
     seed, idx, size = task
     R.seed(seed * 1_000_003 + idx)
     return [_sample() for _ in range(size)]
@@ -1216,11 +1194,6 @@ def _digest(line):
 def generate_corpus(num_samples=DEFAULT_NUM_SAMPLES, output_path=CORPUS_PATH,
                     seed=42, workers=None, verbose=True,
                     num_single=None, num_dialogues=None):
-    """Sinh num_samples dòng KHÔNG TRÙNG NHAU và ghi vào output_path.
-
-    num_single / num_dialogues chỉ để code cũ gọi vẫn chạy: tổng số dòng là
-    tổng hai số này, còn tỉ lệ câu đơn / hội thoại theo CATEGORIES.
-    """
     if num_single is not None or num_dialogues is not None:
         num_samples = (num_single or 0) + (num_dialogues or 0)
     output_path = os.fspath(output_path)
@@ -1234,41 +1207,40 @@ def generate_corpus(num_samples=DEFAULT_NUM_SAMPLES, output_path=CORPUS_PATH,
     seen, stats, written, chunk_id, next_report = set(), Counter(), 0, 0, 100_000
     shuffler = random.Random(seed)
     try:
-        buckets = [open(os.path.join(tmp, f"{i}.txt"), "w", encoding="utf-8") for i in range(NUM_BUCKETS)]
+        buckets = [open(os.path.join(tmp, f"{i}.jsonl"), "w", encoding="utf-8") for i in range(NUM_BUCKETS)]
         try:
             while written < num_samples:
-                # Sinh theo từng đợt nhỏ để RAM không phình ra
                 size = min(CHUNK_SIZE, max(500, (num_samples - written) // CHUNKS_PER_ROUND))
                 tasks = [(seed, chunk_id + i, size) for i in range(CHUNKS_PER_ROUND)]
                 chunk_id += CHUNKS_PER_ROUND
                 results = pool.map(_make_chunk, tasks) if pool else map(_make_chunk, tasks)
                 before = written
                 for chunk in results:
-                    for name, line in chunk:
+                    for sample in chunk:
                         if written >= num_samples:
                             break
+                        line = json.dumps(sample, ensure_ascii=False)
                         h = _digest(line)
                         if h in seen:
                             continue
                         seen.add(h)
                         buckets[shuffler.randrange(NUM_BUCKETS)].write(line + "\n")
-                        stats[name] += 1
+                        stats[sample.get("_cat", "khac")] = stats.get(sample.get("_cat", "khac"), 0) + 1
                         written += 1
                 if written - before < size * CHUNKS_PER_ROUND * 0.02 and written < num_samples:
                     print(f"Cảnh báo: gần hết mẫu mới, dừng ở {written:,} dòng.")
                     break
                 if verbose and written >= next_report:
-                    print(f"  {written:,} dòng ({time.time() - start:.0f} giây)")
+                    print(f"  {written:,} mẫu ({time.time() - start:.0f} giây)")
                     next_report += 100_000
         finally:
             for f in buckets:
                 f.close()
 
-        # Xáo trộn từng ngăn rồi nối lại, mỗi lần chỉ giữ một ngăn trong RAM
         part = output_path + ".tmp"
         with open(part, "w", encoding="utf-8") as out:
             for i in range(NUM_BUCKETS):
-                with open(os.path.join(tmp, f"{i}.txt"), encoding="utf-8") as f:
+                with open(os.path.join(tmp, f"{i}.jsonl"), encoding="utf-8") as f:
                     lines = f.readlines()
                 shuffler.shuffle(lines)
                 out.writelines(lines)
@@ -1281,35 +1253,56 @@ def generate_corpus(num_samples=DEFAULT_NUM_SAMPLES, output_path=CORPUS_PATH,
 
     if verbose:
         mb = os.path.getsize(output_path) / 1e6
-        print(f"Xong: {written:,} dòng, {mb:.1f} MB, {time.time() - start:.0f} giây -> {output_path}")
+        print(f"Xong: {written:,} mẫu, {mb:.1f} MB, {time.time() - start:.0f} giây -> {output_path}")
         for name in _NAMES:
-            print(f"  {name:<11} {stats[name]:>9,}  ({stats[name] / max(written, 1):.1%})")
+            cnt = stats.get(name, 0)
+            print(f"  {name:<12} {cnt:>9,}  ({cnt / max(written, 1):.1%})")
     return output_path
 
 
-# ---------- Hai hàm cũ, giữ lại để code khác vẫn import được ----------
-
-def _collect(num, want_dialogue):
-    out = []
-    while len(out) < num:
-        line = _sample()[1]
-        if line.startswith("A: ") == want_dialogue:
-            out.append(line)
-    return out
-
-
-def generate_single_sentences(num_sentences):
-    return _collect(num_sentences, False)
+def load_jsonl(path: str) -> List[Dict[str, str]]:
+    samples = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                samples.append(json.loads(line))
+    return samples
 
 
-def generate_dialogues(num_dialogues):
-    return _collect(num_dialogues, True)
+def load_external_jsonl(path: str) -> List[Dict[str, str]]:
+    samples = []
+    with open(path, "r", encoding="utf-8") as f:
+        content = f.read().strip()
+    try:
+        data = json.loads(content)
+        if isinstance(data, list):
+            for item in data:
+                if "user" in item and "assistant" in item:
+                    samples.append({"user": item["user"], "assistant": item["assistant"]})
+                elif "conversations" in item:
+                    msgs = item["conversations"]
+                    for i in range(0, len(msgs) - 1, 2):
+                        if msgs[i].get("from") == "user" and msgs[i + 1].get("from") == "assistant":
+                            samples.append({"user": msgs[i]["value"], "assistant": msgs[i + 1]["value"]})
+    except json.JSONDecodeError:
+        for line in content.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+                if "user" in item and "assistant" in item:
+                    samples.append({"user": item["user"], "assistant": item["assistant"]})
+            except json.JSONDecodeError:
+                continue
+    return samples
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Sinh corpus tiếng Việt tổng hợp")
-    ap.add_argument("-n", "--num", type=int, default=DEFAULT_NUM_SAMPLES, help="số dòng")
-    ap.add_argument("-o", "--output", default=CORPUS_PATH, help="file đầu ra")
+    ap = argparse.ArgumentParser(description="Sinh corpus hội thoại tiếng Việt tổng hợp (SFT)")
+    ap.add_argument("-n", "--num", type=int, default=DEFAULT_NUM_SAMPLES, help="số mẫu")
+    ap.add_argument("-o", "--output", default=CORPUS_PATH, help="file đầu ra (.jsonl)")
     ap.add_argument("-w", "--workers", type=int, default=None, help="số tiến trình")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()

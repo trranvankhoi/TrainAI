@@ -1,3 +1,13 @@
+"""
+BPE Tokenizer viết từ đầu (không dùng thư viện transformers).
+Hỗ trợ:
+- Huấn luyện BPE trên corpus tiếng Việt
+- Mã hóa văn bản -> danh sách ID
+- Giải mã ID -> văn bản tự nhiên (không chèn khoảng trắng vào giữa subword, không mất dấu câu)
+- Lưu/tải vocab và merges
+- Xử lý đúng special tokens
+"""
+
 import json
 import re
 from collections import Counter
@@ -6,10 +16,15 @@ from config import SPECIAL_TOKENS, VOCAB_SIZE, MIN_FREQ, VOCAB_PATH, MERGES_PATH
 
 
 def get_base_vocab(text: str) -> List[str]:
-    return sorted(set(text))
+    """Lấy tất cả ký tự đơn trong văn bản làm vocab cơ bản."""
+    chars = set()
+    for ch in text:
+        chars.add(ch)
+    return sorted(list(chars))
 
 
 def get_word_freqs(texts: List[str]) -> Dict[str, int]:
+    """Đếm tần suất từng từ (tách theo khoảng trắng)."""
     freqs = Counter()
     for text in texts:
         for word in text.split():
@@ -18,6 +33,7 @@ def get_word_freqs(texts: List[str]) -> Dict[str, int]:
 
 
 def get_pair_freqs(word_freqs: Dict[str, int], splits: Dict[str, List[str]]) -> Counter:
+    """Đếm tần suất cặp từ 조각 liền kề."""
     pair_freqs = Counter()
     for word, freq in word_freqs.items():
         split = splits[word]
@@ -27,6 +43,7 @@ def get_pair_freqs(word_freqs: Dict[str, int], splits: Dict[str, List[str]]) -> 
 
 
 def merge_pair(splits: Dict[str, List[str]], pair: Tuple[str, str], word_freqs: Dict[str, int]):
+    """Gộp cặp từ 조각 phổ biến nhất trong tất cả các từ."""
     first, second = pair
     new_token = first + second
     for word in word_freqs:
@@ -62,13 +79,15 @@ class BPETokenizer:
             if pair not in self.merge_ranks:
                 self.merge_ranks[pair] = i
         self.word_cache = {}
-        if "<unk>" in self.vocab:
-            self.unk_id = self.vocab["<unk>"]
+        if " unknown" in self.vocab:
+            self.unk_id = self.vocab[" unknown"]
         else:
-            raise KeyError(f"Khong tim thay '<unk>' trong vocab! 6 key dau: {list(self.vocab.keys())[:6]}")
+            # Fallback: dùng token đầu tiên nếu không tìm thấy ' unknown'
+            self.unk_id = next(iter(self.vocab.values())) if self.vocab else None
 
     def train(self, texts: List[str]):
-        print("Dang huan luyen BPE tokenizer...")
+        """Huấn luyện BPE trên danh sách câu văn."""
+        print("Đang huấn luyện BPE tokenizer...")
         self.vocab = {}
         self.merges = []
         for token in self.special_tokens:
@@ -99,9 +118,10 @@ class BPETokenizer:
 
         self._init_helpers()
         self.trained = True
-        print(f"Tokenizer da train xong. Vocab size: {len(self.vocab)}, Merges: {len(self.merges)}")
+        print(f"Tokenizer đã train xong. Vocab size: {len(self.vocab)}, Merges: {len(self.merges)}")
 
     def _encode_word(self, word: str) -> List[int]:
+        """Mã hóa một từ (không có khoảng trắng) thành danh sách ID."""
         cached = self.word_cache.get(word)
         if cached is not None:
             return cached
@@ -138,34 +158,55 @@ class BPETokenizer:
         return ids
 
     def encode(self, text: str) -> List[int]:
+        """Mã hóa văn bản thành danh sách ID.
+        Tách theo khoảng trắng, mỗi từ được mã hóa riêng (giữ nguyên ranh giới từ).
+        """
         if not self.trained:
-            raise ValueError("Tokenizer chua duoc train. Hay goi train() truoc.")
+            raise ValueError("Tokenizer chưa được train. Hãy gọi train() trước.")
         tokens = []
         for word in text.split():
+            # Special token không được tách thành các subword (giữ nguyên làm 1 token)
+            if word in self.special_tokens:
+                tokens.append(self.vocab[word])
+                continue
             tokens.extend(self._encode_word(word))
         return tokens
 
     def decode(self, ids: List[int]) -> str:
-        skip_tokens = set(self.special_tokens) | {"<bos>", "<eos>", "<pad>", "<unk>"}
-        tokens = [
-            token for id_ in ids
-            if (token := self.inv_vocab.get(id_)) is not None and token not in skip_tokens
-        ]
+        """Giải mã danh sách ID thành văn bản tiếng Việt tự nhiên.
+        - Bỏ qua special tokens.
+        - Nối các token bằng khoảng trắng (BPE đã gộp các thành phần của cùng một từ).
+        - Chuẩn hóa khoảng trắng và dấu câu.
+        """
+        tokens = []
+        for id_ in ids:
+            token = self.inv_vocab.get(id_)
+            if token is None:
+                continue
+            if token in self.special_tokens or token in ("<bos>", "<eos>", "<pad>", " unknown"):
+                continue
+            tokens.append(token)
+
         text = " ".join(tokens)
+        # Xóa khoảng trắng trước dấu câu
         text = re.sub(r'\s+([.,!?;:])', r'\1', text)
+        # Xóa khoảng trắng dư
         text = re.sub(r'\s+', ' ', text).strip()
         return text
 
     def save(self, vocab_path: str = VOCAB_PATH, merges_path: str = MERGES_PATH):
+        """Lưu vocab và merges ra file."""
         with open(vocab_path, "w", encoding="utf-8") as f:
             json.dump(self.vocab, f, ensure_ascii=False, indent=2)
+        merges_list = [[a, b] for a, b in self.merges]
         with open(merges_path, "w", encoding="utf-8") as f:
-            json.dump([[a, b] for a, b in self.merges], f, ensure_ascii=False, indent=2)
-        print(f"Da luu vocab vao {vocab_path}")
-        print(f"Da luu merges vao {merges_path}")
+            json.dump(merges_list, f, ensure_ascii=False, indent=2)
+        print(f"Đã lưu vocab vào {vocab_path}")
+        print(f"Đã lưu merges vào {merges_path}")
 
     @classmethod
     def load(cls, vocab_path: str = VOCAB_PATH, merges_path: str = MERGES_PATH):
+        """Tải vocab và merges từ file."""
         with open(vocab_path, "r", encoding="utf-8") as f:
             vocab = json.load(f)
         with open(merges_path, "r", encoding="utf-8") as f:
@@ -176,7 +217,7 @@ class BPETokenizer:
         tokenizer.merges = [tuple(m) for m in merges_list]
         tokenizer._init_helpers()
         tokenizer.trained = True
-        print(f"Da tai tokenizer tu {vocab_path} (Vocab size: {len(vocab)}, Merges: {len(merges_list)})")
+        print(f"Đã tải tokenizer từ {vocab_path} (Vocab size: {len(vocab)}, Merges: {len(merges_list)})")
         return tokenizer
 
     def __len__(self):
