@@ -82,7 +82,7 @@ class PretrainTrainConfig:
     eval_interval: int = 250
     eval_batches: int = 30
     save_interval: int = 250
-    log_interval: int = 20
+    log_interval: int = 1
     seed: int = 42
 
 
@@ -101,7 +101,7 @@ class SFTTrainConfig:
     eval_interval: int = 300
     eval_batches: int = 30
     save_interval: int = 500
-    log_interval: int = 20
+    log_interval: int = 1
     seed: int = 42
 
 
