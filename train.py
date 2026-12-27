@@ -11,7 +11,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
 from config import DataConfig, ModelConfig, PretrainTrainConfig, SFTTrainConfig
-from model import VietMiniLLM
+from model import VietMathLLM
 
 
 class PretrainMemmapDataset(Dataset):
@@ -28,15 +28,13 @@ class PretrainMemmapDataset(Dataset):
     def __getitem__(self, idx: int):
         start = idx * self.seq_len
         chunk = self.data[start : start + self.seq_len + 1].astype(np.int64)
-        x = torch.from_numpy(chunk[:-1].copy())
-        y = torch.from_numpy(chunk[1:].copy())
-        return x, y
+        return torch.from_numpy(chunk[:-1].copy()), torch.from_numpy(chunk[1:].copy())
 
 
 class SFTMemmapDataset(Dataset):
     def __init__(self, ids_path: str, labels_path: str, seq_len: int):
         if not (os.path.exists(ids_path) and os.path.exists(labels_path)):
-            raise FileNotFoundError(f"Không tìm thấy dữ liệu SFT. Hãy chạy data_gen.py --mode sft trước.")
+            raise FileNotFoundError("Không tìm thấy dữ liệu SFT. Hãy chạy data_gen.py --mode sft trước.")
         self.ids = np.memmap(ids_path, dtype=np.uint16, mode="r").reshape(-1, seq_len)
         self.labels = np.memmap(labels_path, dtype=np.int32, mode="r").reshape(-1, seq_len)
 
@@ -46,10 +44,7 @@ class SFTMemmapDataset(Dataset):
     def __getitem__(self, idx: int):
         full_ids = self.ids[idx].astype(np.int64)
         full_lbls = self.labels[idx].astype(np.int64)
-        # Dịch trái 1 bước cho causal next-token prediction
-        x = torch.from_numpy(full_ids[:-1].copy())
-        y = torch.from_numpy(full_lbls[1:].copy())
-        return x, y
+        return torch.from_numpy(full_ids[:-1].copy()), torch.from_numpy(full_lbls[1:].copy())
 
 
 def setup_ddp():
@@ -59,10 +54,8 @@ def setup_ddp():
         world_size = int(os.environ["WORLD_SIZE"])
         dist.init_process_group(backend="nccl")
         torch.cuda.set_device(local_rank)
-        device = torch.device("cuda", local_rank)
-        return True, rank, local_rank, world_size, device
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return False, 0, 0, 1, device
+        return True, rank, local_rank, world_size, torch.device("cuda", local_rank)
+    return False, 0, 0, 1, torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def cleanup_ddp(is_ddp: bool):
@@ -76,37 +69,32 @@ def get_cosine_lr(step: int, warmup_steps: int, max_steps: int, max_lr: float, m
     if step >= max_steps:
         return min_lr
     decay_ratio = (step - warmup_steps) / max(1, max_steps - warmup_steps)
-    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
-    return min_lr + coeff * (max_lr - min_lr)
+    return min_lr + 0.5 * (1.0 + math.cos(math.pi * decay_ratio)) * (max_lr - min_lr)
 
 
-def configure_optimizer(model: VietMiniLLM, lr: float, weight_decay: float):
-    # Chỉ áp dụng weight decay cho ma trận >= 2D, không áp dụng cho RMSNorm 1D
-    decay_params = []
-    nodecay_params = []
-    seen = set()
+def configure_optimizer(model: VietMathLLM, lr: float, weight_decay: float):
+    decay_params, nodecay_params, seen = [], [], set()
     for p in model.parameters():
         if not p.requires_grad or id(p) in seen:
             continue
         seen.add(id(p))
-        if p.dim() >= 2:
-            decay_params.append(p)
-        else:
-            nodecay_params.append(p)
-
-    optim_groups = [
-        {"params": decay_params, "weight_decay": weight_decay},
-        {"params": nodecay_params, "weight_decay": 0.0},
-    ]
-    use_fused = torch.cuda.is_available()
-    return torch.optim.AdamW(optim_groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
+        (decay_params if p.dim() >= 2 else nodecay_params).append(p)
+    return torch.optim.AdamW(
+        [
+            {"params": decay_params, "weight_decay": weight_decay},
+            {"params": nodecay_params, "weight_decay": 0.0},
+        ],
+        lr=lr,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        fused=torch.cuda.is_available(),
+    )
 
 
 @torch.no_grad()
 def evaluate(model, val_loader, eval_batches: int, device, ctx, is_ddp: bool) -> float:
     model.eval()
-    total_loss = 0.0
-    n = 0
+    total_loss, n = 0.0, 0
     for i, (x, y) in enumerate(val_loader):
         if i >= eval_batches:
             break
@@ -115,7 +103,6 @@ def evaluate(model, val_loader, eval_batches: int, device, ctx, is_ddp: bool) ->
             _, loss, _ = model(x, targets=y)
         total_loss += loss.item()
         n += 1
-
     avg = total_loss / max(1, n)
     if is_ddp:
         t = torch.tensor([avg], device=device)
@@ -127,7 +114,7 @@ def evaluate(model, val_loader, eval_batches: int, device, ctx, is_ddp: bool) ->
 
 def save_checkpoint(
     path: str,
-    raw_model: VietMiniLLM,
+    raw_model: VietMathLLM,
     optimizer: torch.optim.Optimizer,
     scaler: torch.amp.GradScaler,
     step: int,
@@ -153,8 +140,9 @@ def save_checkpoint(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", choices=["pretrain", "sft"], required=True)
-    parser.add_argument("--resume", action="store_true", help="Tiếp tục từ checkpoints/<stage>/latest.pt")
-    parser.add_argument("--init_from", type=str, default="", help="Đường dẫn checkpoint pretrain để chạy SFT")
+    parser.add_argument("--epochs", type=int, default=0, help="Ghi đè số epoch trong config")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--init_from", type=str, default="")
     args = parser.parse_args()
 
     is_ddp, rank, local_rank, world_size, device = setup_ddp()
@@ -166,16 +154,16 @@ def main():
         tcfg = PretrainTrainConfig()
         train_ds = PretrainMemmapDataset(dcfg.pretrain_train_bin, mcfg.max_seq_len)
         val_ds = PretrainMemmapDataset(dcfg.pretrain_val_bin, mcfg.max_seq_len)
-        max_steps = tcfg.max_steps
-        warmup_steps = tcfg.warmup_steps
     else:
         tcfg = SFTTrainConfig()
         mcfg.dropout = tcfg.dropout
         train_ds = SFTMemmapDataset(dcfg.sft_train_ids_bin, dcfg.sft_train_labels_bin, mcfg.max_seq_len)
         val_ds = SFTMemmapDataset(dcfg.sft_val_ids_bin, dcfg.sft_val_labels_bin, mcfg.max_seq_len)
-        steps_per_epoch = max(1, len(train_ds) // (tcfg.micro_batch_size * world_size * tcfg.grad_accum_steps))
-        max_steps = steps_per_epoch * tcfg.epochs
-        warmup_steps = int(max_steps * tcfg.warmup_ratio)
+
+    epochs = args.epochs if args.epochs > 0 else tcfg.epochs
+    steps_per_epoch = max(1, len(train_ds) // (tcfg.micro_batch_size * world_size * tcfg.grad_accum_steps))
+    max_steps = steps_per_epoch * epochs
+    warmup_steps = max(20, int(max_steps * tcfg.warmup_ratio))
 
     torch.manual_seed(tcfg.seed + rank)
     np.random.seed(tcfg.seed + rank)
@@ -184,32 +172,27 @@ def main():
     val_sampler = DistributedSampler(val_ds, num_replicas=world_size, rank=rank, shuffle=False) if is_ddp else None
 
     train_loader = DataLoader(
-        train_ds,
-        batch_size=tcfg.micro_batch_size,
-        shuffle=(train_sampler is None),
-        sampler=train_sampler,
-        num_workers=2,
-        pin_memory=True,
-        drop_last=True,
+        train_ds, batch_size=tcfg.micro_batch_size, shuffle=(train_sampler is None),
+        sampler=train_sampler, num_workers=2, pin_memory=True, drop_last=True,
     )
+    if len(train_loader) == 0:
+        raise ValueError(f"Tập train quá nhỏ ({len(train_ds)} mẫu) cho batch size hiện tại.")
+
     val_loader = DataLoader(
-        val_ds,
-        batch_size=tcfg.micro_batch_size,
-        shuffle=False,
-        sampler=val_sampler,
-        num_workers=2,
-        pin_memory=True,
-        drop_last=False,
+        val_ds, batch_size=tcfg.micro_batch_size, shuffle=False,
+        sampler=val_sampler, num_workers=2, pin_memory=True, drop_last=False,
     )
 
-    raw_model = VietMiniLLM(mcfg).to(device)
+    raw_model = VietMathLLM(mcfg).to(device)
     if is_master:
-        print(f"[{args.stage.upper()}] Số tham số mô hình: {raw_model.count_parameters():,} "
-              f"({raw_model.count_parameters()/1e6:.2f}M) | GPUs: {world_size} | Max steps: {max_steps:,}")
+        print(
+            f"[{args.stage.upper()}] Tham số: {raw_model.count_parameters():,} "
+            f"({raw_model.count_parameters()/1e6:.2f}M) | GPUs={world_size} | "
+            f"Epochs={epochs} | Max steps={max_steps:,}"
+        )
 
     optimizer = configure_optimizer(raw_model, lr=tcfg.max_lr, weight_decay=tcfg.weight_decay)
     use_amp = device.type == "cuda"
-    # T4 không có BF16 hardware -> dùng FP16 + GradScaler
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     ctx = torch.amp.autocast("cuda", dtype=torch.float16) if use_amp else nullcontext()
 
@@ -225,9 +208,11 @@ def main():
         start_step = ckpt["step"]
         best_val_loss = ckpt["best_val_loss"]
         if is_master:
-            print(f"[{args.stage.upper()}] Resume từ step {start_step} (best_val_loss={best_val_loss:.4f})")
+            print(f"[{args.stage.upper()}] Resume từ step {start_step}/{max_steps}")
     elif args.stage == "sft":
-        init_path = args.init_from or os.path.join(PretrainTrainConfig.out_dir, "latest.pt")
+        best_pre = os.path.join(PretrainTrainConfig.out_dir, "best.pt")
+        latest_pre = os.path.join(PretrainTrainConfig.out_dir, "latest.pt")
+        init_path = args.init_from or (best_pre if os.path.exists(best_pre) else latest_pre)
         if not os.path.exists(init_path):
             raise FileNotFoundError(f"SFT cần checkpoint pretrain tại '{init_path}'.")
         ckpt = torch.load(init_path, map_location=device, weights_only=False)
@@ -236,8 +221,8 @@ def main():
             print(f"[SFT] Đã nạp trọng số Pretrain từ '{init_path}'")
 
     model = DDP(raw_model, device_ids=[local_rank]) if is_ddp else raw_model
-
     tokens_per_step = tcfg.micro_batch_size * mcfg.max_seq_len * world_size * tcfg.grad_accum_steps
+
     data_iter = iter(train_loader)
     epoch = 0
     if train_sampler is not None:
@@ -265,9 +250,9 @@ def main():
                 x, y = next(data_iter)
 
             x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
-            sync_context = model.no_sync() if (is_ddp and micro_step < tcfg.grad_accum_steps - 1) else nullcontext()
+            sync_ctx = model.no_sync() if (is_ddp and micro_step < tcfg.grad_accum_steps - 1) else nullcontext()
 
-            with sync_context:
+            with sync_ctx:
                 with ctx:
                     _, loss, _ = model(x, targets=y)
                     loss = loss / tcfg.grad_accum_steps
@@ -282,10 +267,10 @@ def main():
         if is_master and (step + 1) % tcfg.log_interval == 0:
             dt = time.time() - t0
             tok_sec = (tokens_per_step * tcfg.log_interval) / max(dt, 1e-6)
-            seen_b = ((step + 1) * tokens_per_step) / 1e9
+            seen_m = ((step + 1) * tokens_per_step) / 1e6
             print(
-                f"step {step+1:6d}/{max_steps} | loss {accum_loss:.4f} | lr {lr:.2e} | "
-                f"gnorm {grad_norm:.2f} | {tok_sec:,.0f} tok/s | seen {seen_b:.3f}B"
+                f"step {step+1:5d}/{max_steps} | loss {accum_loss:.4f} | lr {lr:.2e} | "
+                f"gnorm {grad_norm:.2f} | {tok_sec:,.0f} tok/s | seen {seen_m:.1f}M"
             )
             t0 = time.time()
 
@@ -303,7 +288,7 @@ def main():
 
         if is_master and ((step + 1) % tcfg.save_interval == 0 or (step + 1) == max_steps):
             save_checkpoint(latest_ckpt, raw_model, optimizer, scaler, step + 1, best_val_loss, mcfg)
-            print(f">>> Đã lưu checkpoint tại {latest_ckpt} (step {step+1})")
+            print(f">>> Đã lưu checkpoint tại {latest_ckpt}")
 
     cleanup_ddp(is_ddp)
 
