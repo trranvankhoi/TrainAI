@@ -26,8 +26,8 @@ def precompute_rope_cache(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
     t = torch.arange(max_seq_len, dtype=torch.float32)
-    freqs = torch.outer(t, inv_freq)  # (T, head_dim // 2)
-    emb = torch.cat([freqs, freqs], dim=-1)  # (T, head_dim)
+    freqs = torch.outer(t, inv_freq)
+    emb = torch.cat([freqs, freqs], dim=-1)
     return emb.cos(), emb.sin()
 
 
@@ -43,7 +43,6 @@ def apply_rope(
     sin: torch.Tensor,
     pos_offset: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    # q: (B, H, T, D), k: (B, KV_H, T, D)
     seq_len = q.size(2)
     cos_slice = cos[pos_offset : pos_offset + seq_len].unsqueeze(0).unsqueeze(0).to(q.dtype)
     sin_slice = sin[pos_offset : pos_offset + seq_len].unsqueeze(0).unsqueeze(0).to(q.dtype)
@@ -102,11 +101,9 @@ class GroupedQueryAttention(nn.Module):
         k_rep = repeat_kv(k, self.n_rep)
         v_rep = repeat_kv(v, self.n_rep)
 
-        # Khi decode từng token với KV-cache (seq_len == 1), không cần causal mask
         is_causal = (past_kv is None) or (seq_len > 1)
         attn_drop = self.dropout if self.training else 0.0
 
-        # PyTorch SDPA tự chọn Memory-Efficient Attention trên Kaggle Tesla T4
         out = F.scaled_dot_product_attention(
             q, k_rep, v_rep, attn_mask=None, dropout_p=attn_drop, is_causal=is_causal
         )
@@ -150,7 +147,7 @@ class TransformerBlock(nn.Module):
         return x, present_kv
 
 
-class VietMiniLLM(nn.Module):
+class VietMathLLM(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.cfg = cfg
@@ -168,20 +165,16 @@ class VietMiniLLM(nn.Module):
         self.register_buffer("rope_sin", sin, persistent=False)
 
         self.apply(self._init_weights)
-        # Scale residual output projections
         residual_std = 0.02 / math.sqrt(2 * cfg.n_layers)
         for name, p in self.named_parameters():
             if name.endswith("o_proj.weight") or name.endswith("down_proj.weight"):
                 nn.init.normal_(p, mean=0.0, std=residual_std)
 
     def _init_weights(self, module: nn.Module) -> None:
-        if isinstance(module, nn.Linear):
-            nn.init.normal_(module.weight, mean=0.0, std=0.02)
-        elif isinstance(module, nn.Embedding):
+        if isinstance(module, (nn.Linear, nn.Embedding)):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     def count_parameters(self, non_embedding: bool = False) -> int:
-        # Weight tying -> không đếm trùng lm_head
         total = sum(p.numel() for p in set(self.parameters()))
         if non_embedding:
             total -= self.embed_tokens.weight.numel()
@@ -214,7 +207,6 @@ class VietMiniLLM(nn.Module):
             )
             return logits, loss, new_past_kvs
 
-        # Khi inference chỉ lấy logits của token cuối để tiết kiệm VRAM
         logits = self.lm_head(x[:, -1:, :])
         return logits, None, new_past_kvs
 
@@ -222,21 +214,18 @@ class VietMiniLLM(nn.Module):
     def generate_stream(
         self,
         input_ids: torch.Tensor,
-        max_new_tokens: int = 192,
-        temperature: float = 0.7,
-        top_k: int = 40,
+        max_new_tokens: int = 320,
+        temperature: float = 0.0,
+        top_k: int = 20,
         top_p: float = 0.9,
-        repetition_penalty: float = 1.12,
+        repetition_penalty: float = 1.05,
         stop_token_ids: Optional[List[int]] = None,
     ):
-        """
-        Generator trả về từng token_id một, sử dụng KV-cache và dừng ngay khi gặp <|im_end|>.
-        """
+        """Sinh lời giải từng token với KV-cache, dừng ngay khi gặp <|im_end|>."""
         self.eval()
         if stop_token_ids is None:
             stop_token_ids = [self.cfg.im_end_token_id, self.cfg.eos_token_id]
 
-        # Giới hạn prompt không vượt quá max_seq_len - 1
         if input_ids.size(1) >= self.cfg.max_seq_len:
             input_ids = input_ids[:, -(self.cfg.max_seq_len - 1) :]
 
@@ -247,9 +236,8 @@ class VietMiniLLM(nn.Module):
         for _ in range(max_steps):
             next_logits = logits[:, -1, :].float()
 
-            # Repetition penalty
             if repetition_penalty != 1.0 and len(generated) > 0:
-                unique_ids = torch.tensor(list(set(generated[-128:])), device=next_logits.device)
+                unique_ids = torch.tensor(list(set(generated[-96:])), device=next_logits.device)
                 scores = next_logits[0, unique_ids]
                 next_logits[0, unique_ids] = torch.where(
                     scores < 0, scores * repetition_penalty, scores / repetition_penalty
@@ -259,11 +247,9 @@ class VietMiniLLM(nn.Module):
                 next_id = torch.argmax(next_logits, dim=-1, keepdim=True)
             else:
                 next_logits = next_logits / temperature
-
                 if top_k > 0:
                     v, _ = torch.topk(next_logits, min(top_k, next_logits.size(-1)))
                     next_logits[next_logits < v[:, [-1]]] = float("-inf")
-
                 if 0.0 < top_p < 1.0:
                     sorted_logits, sorted_indices = torch.sort(next_logits, descending=True)
                     probs = F.softmax(sorted_logits, dim=-1)
