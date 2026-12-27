@@ -9,12 +9,12 @@ from tqdm import tqdm
 from config import DataConfig, ModelConfig, SpecialTokens
 
 
-class VietTokenizer:
+class MathTokenizer:
     def __init__(self, tokenizer_path: str = DataConfig.tokenizer_path):
         if not os.path.exists(tokenizer_path):
             raise FileNotFoundError(
                 f"Không tìm thấy tokenizer tại '{tokenizer_path}'. "
-                "Hãy chạy: python tokenizer.py --train"
+                "Hãy chạy: python3 tokenizer.py --train"
             )
         self.tok = Tokenizer.from_file(tokenizer_path)
         self.special = SpecialTokens()
@@ -46,9 +46,9 @@ class VietTokenizer:
         self, messages: List[Dict[str, str]], max_seq_len: int = ModelConfig.max_seq_len
     ) -> Tuple[List[int], List[int]]:
         """
-        Mã hóa hội thoại ChatML với Loss Masking:
-        - System & User: labels = -100 (không tính loss -> model không học nối tiếp câu của user)
-        - Assistant: labels = token_ids thực tế (bao gồm cả <|im_end|> để model biết dừng)
+        Mã hóa hội thoại ChatML:
+        - System & User: labels = -100 (không tính loss)
+        - Assistant: labels = token_ids của lời giải + <|im_end|>
         """
         input_ids: List[int] = []
         labels: List[int] = []
@@ -73,12 +73,9 @@ class VietTokenizer:
             input_ids.extend(newline_ids)
             labels.extend([-100] * len(newline_ids))
 
-        input_ids = input_ids[:max_seq_len]
-        labels = labels[:max_seq_len]
-        return input_ids, labels
+        return input_ids[:max_seq_len], labels[:max_seq_len]
 
     def format_chat_prompt(self, messages: List[Dict[str, str]]) -> List[int]:
-        """Tạo prompt cho inference, kết thúc bằng '<|im_start|>assistant\\n'."""
         prompt = ""
         for msg in messages:
             role = msg["role"].strip()
@@ -88,28 +85,33 @@ class VietTokenizer:
         return self.tok.encode(prompt).ids
 
 
-def stream_vietnamese_corpus_for_tokenizer(max_docs: int) -> Iterator[str]:
+def stream_math_corpus_for_tokenizer(max_docs: int) -> Iterator[str]:
     count = 0
-    print(f"[Tokenizer] Đang stream dữ liệu tiếng Việt từ Wikipedia & FineWeb-2 (tối đa {max_docs:,} văn bản)...")
+    print(f"[Tokenizer] Đang stream dữ liệu Toán & Tiếng Việt (tối đa {max_docs:,} văn bản)...")
 
-    # 1. Wikipedia tiếng Việt (lấy ~100k bài)
+    # 1. MetaMathQA tiếng Việt
     try:
-        wiki_ds = load_dataset("wikimedia/wikipedia", "20231101.vi", split="train", streaming=True)
-        wiki_limit = min(max_docs // 2, 100_000)
-        for row in wiki_ds:
-            text = (row.get("text") or "").strip()
-            if len(text) >= 100:
-                yield text
+        mm_ds = load_dataset(
+            "5CD-AI/Vietnamese-395k-meta-math-MetaMathQA-gg-translated",
+            split="train",
+            streaming=True,
+        )
+        mm_limit = min(max_docs // 2, 100_000)
+        for row in mm_ds:
+            q = (row.get("query_vi") or "").strip()
+            r = (row.get("response_vi") or "").strip()
+            if q and r:
+                yield f"Bài toán: {q}\nLời giải:\n{r}\nĐáp số: 0"
                 count += 1
-                if count >= wiki_limit:
+                if count >= mm_limit:
                     break
     except Exception as e:
-        print(f"[Tokenizer] Cảnh báo khi tải Wikipedia: {e}")
+        print(f"[Tokenizer] Cảnh báo MetaMathQA: {e}")
 
-    # 2. FineWeb-2 tiếng Việt (vie_Latn)
+    # 2. Wikipedia tiếng Việt
     try:
-        fw_ds = load_dataset("HuggingFaceFW/fineweb-2", name="vie_Latn", split="train", streaming=True)
-        for row in fw_ds:
+        wiki_ds = load_dataset("wikimedia/wikipedia", "20231101.vi", split="train", streaming=True)
+        for row in wiki_ds:
             text = (row.get("text") or "").strip()
             if len(text) >= 100:
                 yield text
@@ -117,7 +119,21 @@ def stream_vietnamese_corpus_for_tokenizer(max_docs: int) -> Iterator[str]:
                 if count >= max_docs:
                     break
     except Exception as e:
-        print(f"[Tokenizer] Cảnh báo khi tải FineWeb-2: {e}")
+        print(f"[Tokenizer] Cảnh báo Wikipedia: {e}")
+
+    # 3. Dự phòng FineWeb-2 nếu chưa đủ max_docs
+    if count < max_docs:
+        try:
+            fw_ds = load_dataset("HuggingFaceFW/fineweb-2", name="vie_Latn", split="train", streaming=True)
+            for row in fw_ds:
+                text = (row.get("text") or "").strip()
+                if len(text) >= 100:
+                    yield text
+                    count += 1
+                    if count >= max_docs:
+                        break
+        except Exception as e:
+            print(f"[Tokenizer] Cảnh báo FineWeb-2: {e}")
 
 
 def train_tokenizer(
@@ -129,7 +145,11 @@ def train_tokenizer(
     special = SpecialTokens()
 
     tok = Tokenizer(models.BPE(unk_token=special.unk_token))
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    # Tách riêng từng chữ số 0-9 giúp model tính toán chính xác hơn hẳn
+    tok.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Digits(individual_digits=True),
+        pre_tokenizers.ByteLevel(add_prefix_space=False),
+    ])
     tok.decoder = decoders.ByteLevel()
 
     trainer = trainers.BpeTrainer(
@@ -140,7 +160,7 @@ def train_tokenizer(
         show_progress=True,
     )
 
-    iterator = tqdm(stream_vietnamese_corpus_for_tokenizer(max_docs), total=max_docs, desc="Streaming text")
+    iterator = tqdm(stream_math_corpus_for_tokenizer(max_docs), total=max_docs, desc="Streaming")
     tok.train_from_iterator(iterator, trainer=trainer)
     tok.save(out_path)
     print(f"[Tokenizer] Đã lưu thành công tại '{out_path}' (vocab_size={tok.get_vocab_size()})")
@@ -148,7 +168,7 @@ def train_tokenizer(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--train", action="store_true", help="Train tokenizer BPE tiếng Việt từ đầu")
+    parser.add_argument("--train", action="store_true")
     parser.add_argument("--max_docs", type=int, default=DataConfig.tokenizer_train_docs)
     parser.add_argument("--out", type=str, default=DataConfig.tokenizer_path)
     args = parser.parse_args()
@@ -156,10 +176,9 @@ if __name__ == "__main__":
     if args.train:
         train_tokenizer(out_path=args.out, max_docs=args.max_docs)
     else:
-        vt = VietTokenizer(args.out)
-        sample = "Xin chào! Mình là VietMini, mô hình ngôn ngữ tiếng Việt 70M tham số."
-        ids = vt.encode(sample)
-        print("Vocab size:", vt.vocab_size)
-        print("Tokens:", ids)
-        print("Decoded:", vt.decode(ids))
-        
+        mt = MathTokenizer(args.out)
+        sample = "Giải phương trình 2x + 1234 = 5678. Đáp số: 2222"
+        enc = mt.tok.encode(sample)
+        print("Vocab size:", mt.vocab_size)
+        print("Tokens:", enc.tokens)
+        print("Decoded:", mt.decode(enc.ids))
